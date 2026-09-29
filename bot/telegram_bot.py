@@ -1,0 +1,621 @@
+"""
+FOMO Copy Trading Bot — Telegram Control Bot
+Your dashboard: manage, monitor, and control the copy trading bot via Telegram commands.
+"""
+
+import logging
+from datetime import datetime, timezone
+
+from telegram import Update
+from telegram.ext import Application, CommandHandler, ContextTypes
+from telegram.constants import ParseMode
+
+from config import settings
+from database.db import Database
+from core.paper_trader import PaperTrader
+from core.trader_scorer import TraderScorer
+
+logger = logging.getLogger(__name__)
+
+
+class TelegramControlBot:
+    """
+    Telegram bot interface for monitoring and controlling the FOMO Copy Trading Bot.
+    Provides commands for portfolio tracking, trader analysis, and trade management.
+    """
+
+    def __init__(self, db: Database, paper_trader: PaperTrader, trader_scorer: TraderScorer):
+        self.db = db
+        self.paper_trader = paper_trader
+        self.trader_scorer = trader_scorer
+        self.app = None
+        self._start_time = datetime.now(timezone.utc)
+        # These will be set by main.py for test commands
+        self.copy_engine = None
+        self.market_data = None
+        self.token_checker = None
+        self.signal_parser = None
+        self.risk_manager = None
+
+    def set_event_callback(self):
+        """
+        Returns an async callback function that sends notifications
+        to the admin chat when trading events occur.
+        """
+        async def notify_event(event: dict):
+            if not self.app or not settings.TELEGRAM_ADMIN_CHAT_ID:
+                return
+
+            action = event.get("action", "")
+            token = event.get("token_symbol", "???")
+            trader = event.get("trader_name", "Unknown")
+            details = event.get("details", "")
+
+            if action == "TRADE_OPENED":
+                emoji = "+"
+                price = event.get("entry_price", 0)
+                size = event.get("position_size", 0)
+                score = event.get("trust_score", 0)
+                msg = (
+                    f"{emoji} <b>TRADE OPENED</b>\n\n"
+                    f"Token: <b>{token}</b>\n"
+                    f"Trader: {trader} (Score: {score:.1f})\n"
+                    f"Entry: ${price:.10f}\n"
+                    f"Size: ${size:.2f}\n"
+                    f"{details}"
+                )
+            elif action == "REJECTED":
+                emoji = "X"
+                msg = (
+                    f"{emoji} <b>SIGNAL REJECTED</b>\n\n"
+                    f"Token: <b>{token}</b>\n"
+                    f"Trader: {trader}\n"
+                    f"{details}"
+                )
+            elif action == "TRACKED":
+                emoji = "#"
+                msg = (
+                    f"{emoji} <b>SIGNAL TRACKED</b>\n\n"
+                    f"Token: <b>{token}</b>\n"
+                    f"Trader: {trader}\n"
+                    f"{details}"
+                )
+            elif action == "PRICE_ERROR":
+                emoji = "!"
+                msg = (
+                    f"{emoji} <b>PRICE ERROR</b>\n\n"
+                    f"Token: {event.get('token_address', '???')[:16]}...\n"
+                    f"{details}"
+                )
+            else:
+                return
+
+            try:
+                await self.app.bot.send_message(
+                    chat_id=settings.TELEGRAM_ADMIN_CHAT_ID,
+                    text=msg,
+                    parse_mode=ParseMode.HTML
+                )
+            except Exception as e:
+                logger.error("Failed to send notification: %s", e)
+
+        return notify_event
+
+    # ──────────────────────────────────────────────
+    #  Command Handlers
+    # ──────────────────────────────────────────────
+
+    async def _cmd_start(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Welcome message with bot overview."""
+        msg = (
+            "<b>FOMO Copy Trading Bot</b>\n"
+            "========================\n\n"
+            "Your intelligent copy trading assistant:\n\n"
+            "- Monitors elite trader channels in real-time\n"
+            "- Tracks & scores each trader's performance\n"
+            "- Checks token safety (anti-honeypot)\n"
+            "- Only copies proven profitable traders\n"
+            "- Paper trades with smart risk management\n\n"
+            "========================\n"
+            "Type /help to see all commands\n"
+            "Type /test [token_address] to test with a real token"
+        )
+        await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
+
+    async def _cmd_help(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """List all available commands."""
+        msg = (
+            "<b>Available Commands</b>\n"
+            "========================\n\n"
+            "<b>Dashboard:</b>\n"
+            "/status - Bot status & uptime\n"
+            "/portfolio - Balance, PnL, win rate\n"
+            "/positions - Open positions with live PnL\n"
+            "/trades - Recent trade history\n"
+            "/pnl - Detailed profit/loss breakdown\n\n"
+            "<b>Traders:</b>\n"
+            "/traders - All tracked traders & scores\n"
+            "/leaderboard - Top traders by trust score\n\n"
+            "<b>Testing:</b>\n"
+            "/test [token_address] - Force a paper trade on a token\n"
+            "/check [token_address] - Check token safety without trading\n"
+            "/price [token_address] - Get current token price\n\n"
+            "<b>How to test:</b>\n"
+            "1. Use /test with a Solana/EVM token address\n"
+            "2. Or add me as admin to a trader channel\n"
+            "3. Or just paste a contract address here"
+        )
+        await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
+
+    async def _cmd_status(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Show bot status and overview."""
+        try:
+            uptime = datetime.now(timezone.utc) - self._start_time
+            hours, remainder = divmod(int(uptime.total_seconds()), 3600)
+            minutes, seconds = divmod(remainder, 60)
+
+            signal_count = await self.db.get_signal_count()
+            trader_count = await self.db.get_trader_count()
+            open_trades = await self.db.get_open_trades()
+
+            # Auto-trader stats
+            auto_stats = {}
+            if hasattr(self, 'auto_trader') and self.auto_trader:
+                auto_stats = self.auto_trader.get_stats()
+
+            ws_status = "LIVE" if auto_stats.get("ws_connected") else "Polling"
+
+            msg = (
+                "<b>FOMO Copy Trading Bot</b>\n"
+                "========================\n\n"
+                f"Uptime: {hours}h {minutes}m {seconds}s\n"
+                f"Mode: Autonomous Paper Trading\n\n"
+                f"<b>FOMO Connection:</b>\n"
+                f"Elite traders: {auto_stats.get('elite_traders', 0)}\n"
+                f"Trades detected: {auto_stats.get('trades_seen', 0)}\n"
+                f"Real-time feed: {ws_status}\n"
+                f"Scans completed: {auto_stats.get('scan_count', 0)}\n\n"
+                f"<b>Trading:</b>\n"
+                f"Tokens traded: {auto_stats.get('tokens_traded', 0)}\n"
+                f"Open positions: {len(open_trades)}/{settings.MAX_OPEN_POSITIONS}\n"
+                f"Signals recorded: {signal_count}\n"
+                f"Traders tracked: {trader_count}\n"
+            )
+            await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
+        except Exception as e:
+            await update.message.reply_text(f"Error: {e}")
+
+    async def _cmd_portfolio(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Show portfolio summary."""
+        try:
+            summary = await self.paper_trader.get_portfolio_summary_async()
+
+            pnl_sign = "+" if summary["total_pnl_usd"] >= 0 else ""
+
+            msg = (
+                "<b>Portfolio Summary</b>\n"
+                "========================\n\n"
+                f"Balance: <b>${summary['current_balance']:,.2f}</b>\n"
+                f"Initial: ${summary['initial_balance']:,.2f}\n\n"
+                f"PnL: <b>{pnl_sign}${summary['total_pnl_usd']:,.2f}</b> "
+                f"({pnl_sign}{summary['total_pnl_pct']:.2f}%)\n\n"
+                f"Total Trades: {summary['total_trades']}\n"
+                f"Winning: {summary['winning_trades']}\n"
+                f"Win Rate: {summary['win_rate']:.1f}%\n\n"
+                f"Open Positions: {summary['open_positions']}\n"
+                f"Allocated: ${summary['allocated_capital']:,.2f}\n"
+                f"Available: ${summary['current_balance']:,.2f}"
+            )
+            await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
+        except Exception as e:
+            await update.message.reply_text(f"Error: {e}")
+
+    async def _cmd_traders(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """List all tracked traders with their scores."""
+        try:
+            traders = await self.db.get_all_traders()
+
+            if not traders:
+                await update.message.reply_text("No traders tracked yet. Waiting for signals...")
+                return
+
+            msg = "<b>Tracked Traders</b>\n========================\n\n"
+
+            for i, trader in enumerate(traders[:20], 1):
+                score = trader["trust_score"]
+                if score >= 80:
+                    badge = "[STAR]"
+                elif score >= 60:
+                    badge = "[OK]"
+                elif score > 0:
+                    badge = "[WARN]"
+                else:
+                    badge = "[NEW]"
+
+                name = trader["display_name"] or trader["username"] or "Unknown"
+                win_rate = 0
+                if trader["total_signals"] > 0 and trader["winning_signals"] > 0:
+                    win_rate = (trader["winning_signals"] / trader["total_signals"]) * 100
+
+                msg += (
+                    f"{badge} <b>{name}</b>\n"
+                    f"   Score: {score:.1f} | Signals: {trader['total_signals']} | "
+                    f"Win: {win_rate:.0f}% | Avg: {trader['avg_return_pct']:+.1f}%\n\n"
+                )
+
+            await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
+        except Exception as e:
+            await update.message.reply_text(f"Error: {e}")
+
+    async def _cmd_trades(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Show recent trades."""
+        try:
+            trades = await self.db.get_all_trades(limit=10)
+
+            if not trades:
+                await update.message.reply_text("No trades yet. Use /test [token] to make a test trade!")
+                return
+
+            msg = "<b>Recent Trades</b>\n========================\n\n"
+
+            for trade in trades:
+                status = trade["status"]
+                if status == "OPEN":
+                    tag = "[OPEN]"
+                elif status == "CLOSED_TP":
+                    tag = "[+TP]"
+                elif status == "CLOSED_SL":
+                    tag = "[-SL]"
+                else:
+                    tag = "[CLOSED]"
+
+                pnl_str = ""
+                if status != "OPEN":
+                    pnl_sign = "+" if trade["pnl_usd"] >= 0 else ""
+                    pnl_str = f" | PnL: {pnl_sign}${trade['pnl_usd']:.2f} ({pnl_sign}{trade['pnl_pct']:.1f}%)"
+
+                trader_name = trade.get("display_name", "Unknown")
+                msg += (
+                    f"{tag} <b>{trade['token_symbol']}</b> ({status})\n"
+                    f"   Entry: ${trade['entry_price']:.10f} | Size: ${trade['position_size_usd']:.2f}{pnl_str}\n"
+                    f"   Trader: {trader_name}\n\n"
+                )
+
+            await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
+        except Exception as e:
+            await update.message.reply_text(f"Error: {e}")
+
+    async def _cmd_pnl(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Detailed PnL breakdown."""
+        try:
+            stats = await self.db.get_trade_stats()
+            summary = await self.paper_trader.get_portfolio_summary_async()
+
+            pnl_sign = "+" if stats["total_pnl_usd"] >= 0 else ""
+
+            msg = (
+                "<b>PnL Breakdown</b>\n"
+                "========================\n\n"
+                f"Total PnL: <b>{pnl_sign}${stats['total_pnl_usd']:,.2f}</b>\n\n"
+                f"Total Trades: {stats['total_trades']}\n"
+                f"Winners: {stats['winning_trades']}\n"
+                f"Losers: {stats['total_trades'] - stats['winning_trades']}\n"
+                f"Win Rate: {stats['win_rate']:.1f}%\n\n"
+                f"Best Trade: {stats['best_trade_pct']:.1f}%\n"
+                f"Worst Trade: {stats['worst_trade_pct']:.1f}%\n\n"
+                f"Starting Balance: ${summary['initial_balance']:,.2f}\n"
+                f"Current Balance: ${summary['current_balance']:,.2f}\n"
+                f"Overall Return: {summary['total_pnl_pct']:+.2f}%"
+            )
+            await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
+        except Exception as e:
+            await update.message.reply_text(f"Error: {e}")
+
+    async def _cmd_positions(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Show current open positions."""
+        try:
+            positions = await self.paper_trader.get_open_positions_async()
+
+            if not positions:
+                await update.message.reply_text("No open positions. Use /test [token] to open a test trade!")
+                return
+
+            msg = "<b>Open Positions</b>\n========================\n\n"
+
+            for pos in positions:
+                trader_name = pos.get("display_name", "Unknown")
+                sl_pct = ((pos["stop_loss_price"] - pos["entry_price"]) / pos["entry_price"]) * 100
+                tp_pct = ((pos["take_profit_price"] - pos["entry_price"]) / pos["entry_price"]) * 100
+
+                msg += (
+                    f"[OPEN] <b>{pos['token_symbol']}</b> ({pos['chain']})\n"
+                    f"   Entry: ${pos['entry_price']:.10f}\n"
+                    f"   Size: ${pos['position_size_usd']:.2f}\n"
+                    f"   SL: ${pos['stop_loss_price']:.10f} ({sl_pct:+.1f}%)\n"
+                    f"   TP: ${pos['take_profit_price']:.10f} ({tp_pct:+.1f}%)\n"
+                    f"   Trader: {trader_name}\n\n"
+                )
+
+            await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
+        except Exception as e:
+            await update.message.reply_text(f"Error: {e}")
+
+    async def _cmd_leaderboard(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Show top traders by trust score."""
+        try:
+            traders = await self.db.get_all_traders()
+            scored_traders = [t for t in traders if t["trust_score"] > 0]
+
+            if not scored_traders:
+                await update.message.reply_text(
+                    "No scored traders yet.\n\n"
+                    "Traders need at least 5 tracked signals with price data to get a score."
+                )
+                return
+
+            msg = "<b>Trader Leaderboard</b>\n========================\n\n"
+
+            for i, trader in enumerate(scored_traders[:10], 1):
+                name = trader["display_name"] or trader["username"] or "Unknown"
+                win_rate = 0
+                if trader["total_signals"] > 0:
+                    win_rate = (trader["winning_signals"] / trader["total_signals"]) * 100
+
+                copyable = "Copying" if trader["trust_score"] >= settings.MIN_TRUST_SCORE_TO_COPY else "Tracking"
+
+                msg += (
+                    f"#{i} <b>{name}</b>\n"
+                    f"   Score: {trader['trust_score']:.1f} | "
+                    f"Win: {win_rate:.0f}% | "
+                    f"Avg: {trader['avg_return_pct']:+.1f}%\n"
+                    f"   Signals: {trader['total_signals']} | {copyable}\n\n"
+                )
+
+            await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
+        except Exception as e:
+            await update.message.reply_text(f"Error: {e}")
+
+    # ──────────────────────────────────────────────
+    #  TEST COMMANDS — For testing the pipeline
+    # ──────────────────────────────────────────────
+
+    async def _cmd_test(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """
+        Force a paper trade on a token (bypasses trust score).
+        Usage: /test <token_address>
+        """
+        if not context.args:
+            await update.message.reply_text(
+                "<b>Usage:</b> /test [token_address]\n\n"
+                "<b>Examples:</b>\n"
+                "/test So11111111111111111111111111111112\n"
+                "/test 0xdac17f958d2ee523a2206206994597c13d831ec7\n\n"
+                "This forces a paper trade (skips trust score check) so you can test the system.",
+                parse_mode=ParseMode.HTML
+            )
+            return
+
+        token_address = context.args[0].strip()
+        await update.message.reply_text(f"Testing token: {token_address[:16]}...\nFetching price and safety data...")
+
+        try:
+            if not self.market_data:
+                await update.message.reply_text("Error: Market data not initialized. Restart the bot.")
+                return
+
+            # Step 1: Detect chain
+            chain = "ethereum" if token_address.startswith("0x") else "solana"
+
+            # Step 2: Get price
+            price_data = await self.market_data.get_token_price(token_address, chain)
+            if not price_data or price_data.get("price_usd", 0) <= 0:
+                await update.message.reply_text(
+                    f"Could not find price for this token on {chain}.\n"
+                    "Make sure the address is correct and the token has liquidity on a DEX."
+                )
+                return
+
+            entry_price = price_data["price_usd"]
+            symbol = price_data.get("symbol", "UNKNOWN")
+            liquidity = price_data.get("liquidity_usd", 0)
+
+            # Step 3: Safety check
+            safety = await self.token_checker.check_token_safety(token_address, chain)
+
+            safety_msg = (
+                f"<b>Token Analysis: {symbol}</b>\n"
+                f"========================\n\n"
+                f"Chain: {chain}\n"
+                f"Price: ${entry_price:.10f}\n"
+                f"Liquidity: ${liquidity:,.0f}\n"
+                f"24h Change: {price_data.get('price_change_24h', 0):.1f}%\n"
+                f"Volume: ${price_data.get('volume_24h', 0):,.0f}\n"
+                f"DEX: {price_data.get('dex', 'Unknown')}\n\n"
+                f"<b>Safety Check:</b>\n"
+                f"Safe: {'YES' if safety['is_safe'] else 'NO'}\n"
+                f"Honeypot: {'YES - DANGER!' if safety['is_honeypot'] else 'No'}\n"
+                f"Risk Level: {safety['risk_level']}\n"
+            )
+
+            if safety['reasons']:
+                safety_msg += "Warnings: " + ", ".join(safety['reasons']) + "\n"
+
+            await update.message.reply_text(safety_msg, parse_mode=ParseMode.HTML)
+
+
+            # Step 4: Force paper trade (test mode — bypass trust score)
+            portfolio = await self.db.get_portfolio()
+            current_balance = portfolio["current_balance"] if portfolio else 100
+
+            # Use risk manager for proper position sizing
+            test_trust_score = 70  # Simulate a "good" trader for test
+            position_size = self.risk_manager.calculate_position_size(test_trust_score, current_balance)
+            sl_price = self.risk_manager.get_stop_loss_price(entry_price, test_trust_score)
+            tp_price = self.risk_manager.get_take_profit_price(entry_price, test_trust_score)
+
+            sl_pct = ((sl_price - entry_price) / entry_price) * 100
+            tp_pct = ((tp_price - entry_price) / entry_price) * 100
+            rr_ratio = abs(tp_pct / sl_pct) if sl_pct != 0 else 0
+            max_loss = position_size * abs(sl_pct) / 100
+
+            # Create a test trader
+            test_trader = await self.db.get_or_create_trader(
+                telegram_user_id=str(update.effective_user.id),
+                username=update.effective_user.username or "tester",
+                display_name="Test Trade",
+                channel_id="test"
+            )
+
+            # Record signal
+            signal_id = await self.db.add_signal(
+                trader_id=test_trader["id"],
+                message_id=update.message.message_id,
+                channel_id="test",
+                token_address=token_address,
+                token_symbol=symbol,
+                chain=chain,
+                action="BUY",
+                entry_price=entry_price,
+                is_honeypot=safety["is_honeypot"],
+                liquidity_usd=liquidity,
+                raw_message=f"/test {token_address}"
+            )
+
+            # Open paper trade
+            trade_id = await self.paper_trader.open_position(
+                signal_id=signal_id,
+                trader_id=test_trader["id"],
+                token_address=token_address,
+                token_symbol=symbol,
+                chain=chain,
+                entry_price=entry_price,
+                position_size_usd=position_size,
+                stop_loss_price=sl_price,
+                take_profit_price=tp_price
+            )
+
+            trade_msg = (
+                f"<b>PAPER TRADE OPENED (Test)</b>\n"
+                f"========================\n\n"
+                f"Trade ID: #{trade_id}\n"
+                f"Token: <b>{symbol}</b>\n"
+                f"Chain: {chain}\n"
+                f"Entry: ${entry_price:.10f}\n"
+                f"Size: ${position_size:.2f}\n\n"
+                f"<b>Risk Management:</b>\n"
+                f"Stop Loss: ${sl_price:.10f} ({sl_pct:.1f}%)\n"
+                f"Take Profit: ${tp_price:.10f} (+{tp_pct:.1f}%)\n"
+                f"Risk/Reward: 1:{rr_ratio:.1f}\n"
+                f"Max Loss: ${max_loss:.2f} ({settings.MAX_RISK_PER_TRADE_PCT}% of balance)\n"
+                f"Trailing Stop: Activates at +{settings.TRAILING_STOP_ACTIVATION_PCT}%\n"
+                f"Timeout: {settings.POSITION_TIMEOUT_HOURS}h\n\n"
+                f"Bot checks SL/TP every 60s.\n"
+                f"/positions - see live status\n"
+                f"/portfolio - see your balance"
+            )
+            await update.message.reply_text(trade_msg, parse_mode=ParseMode.HTML)
+
+        except Exception as e:
+            logger.error("Test command error: %s", e, exc_info=True)
+            await update.message.reply_text(f"Error: {e}")
+
+    async def _cmd_check(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """
+        Check token safety without trading.
+        Usage: /check <token_address>
+        """
+        if not context.args:
+            await update.message.reply_text("Usage: /check [token_address]")
+            return
+
+        token_address = context.args[0].strip()
+        await update.message.reply_text(f"Checking {token_address[:16]}...")
+
+        try:
+            chain = "ethereum" if token_address.startswith("0x") else "solana"
+            price_data = await self.market_data.get_token_price(token_address, chain)
+            safety = await self.token_checker.check_token_safety(token_address, chain)
+
+            if not price_data:
+                await update.message.reply_text("Token not found on DexScreener.")
+                return
+
+            msg = (
+                f"<b>Safety Report</b>\n"
+                f"========================\n\n"
+                f"Token: <b>{price_data.get('symbol', '???')}</b> ({price_data.get('name', '')})\n"
+                f"Chain: {chain}\n"
+                f"Price: ${price_data['price_usd']:.10f}\n"
+                f"Liquidity: ${price_data.get('liquidity_usd', 0):,.0f}\n\n"
+                f"Safe: {'YES' if safety['is_safe'] else 'NO'}\n"
+                f"Honeypot: {'YES!' if safety['is_honeypot'] else 'No'}\n"
+                f"Risk: {safety['risk_level']}\n"
+                f"Liquidity OK: {'Yes' if safety['has_sufficient_liquidity'] else 'No (too low)'}\n"
+            )
+            if safety['reasons']:
+                msg += "\nIssues:\n" + "\n".join(f"- {r}" for r in safety['reasons'])
+
+            await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
+        except Exception as e:
+            await update.message.reply_text(f"Error: {e}")
+
+    async def _cmd_price(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """
+        Get current token price.
+        Usage: /price <token_address>
+        """
+        if not context.args:
+            await update.message.reply_text("Usage: /price [token_address]")
+            return
+
+        token_address = context.args[0].strip()
+
+        try:
+            chain = "ethereum" if token_address.startswith("0x") else "solana"
+            price_data = await self.market_data.get_token_price(token_address, chain)
+
+            if not price_data:
+                await update.message.reply_text("Token not found.")
+                return
+
+            msg = (
+                f"<b>{price_data.get('symbol', '???')}</b> ({price_data.get('name', '')})\n\n"
+                f"Price: ${price_data['price_usd']:.10f}\n"
+                f"24h Change: {price_data.get('price_change_24h', 0):+.1f}%\n"
+                f"Volume 24h: ${price_data.get('volume_24h', 0):,.0f}\n"
+                f"Liquidity: ${price_data.get('liquidity_usd', 0):,.0f}\n"
+                f"DEX: {price_data.get('dex', 'Unknown')}\n"
+                f"Chain: {chain}"
+            )
+            await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
+        except Exception as e:
+            await update.message.reply_text(f"Error: {e}")
+
+    async def send_trade_close_notification(self, closed_trade: dict) -> None:
+        """Send notification when a trade is closed by SL/TP."""
+        if not self.app or not settings.TELEGRAM_ADMIN_CHAT_ID:
+            return
+
+        pnl = closed_trade.get("pnl_usd", 0)
+        status = closed_trade.get("status", "CLOSED")
+        status_label = "TAKE PROFIT" if status == "CLOSED_TP" else "STOP LOSS"
+        pnl_sign = "+" if pnl >= 0 else ""
+
+        msg = (
+            f"<b>TRADE CLOSED - {status_label}</b>\n\n"
+            f"Token: <b>{closed_trade.get('token_symbol', '???')}</b>\n"
+            f"Entry: ${closed_trade.get('entry_price', 0):.10f}\n"
+            f"Exit: ${closed_trade.get('exit_price', 0):.10f}\n"
+            f"Size: ${closed_trade.get('position_size', 0):.2f}\n"
+            f"PnL: <b>{pnl_sign}${pnl:.2f} ({pnl_sign}{closed_trade.get('pnl_pct', 0):.1f}%)</b>\n"
+            f"Trader: {closed_trade.get('trader_name', 'Unknown')}"
+        )
+
+        try:
+            await self.app.bot.send_message(
+                chat_id=settings.TELEGRAM_ADMIN_CHAT_ID,
+                text=msg,
+                parse_mode=ParseMode.HTML
+            )
+        except Exception as e:
+            logger.error("Failed to send close notification: %s", e)

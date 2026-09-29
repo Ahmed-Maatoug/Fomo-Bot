@@ -1,0 +1,532 @@
+"""
+FOMO Copy Trading Bot — Elite Trader Copy Engine
+Uses the FOMO Family API (fomoapi.io) to:
+1. Pull the leaderboard — find top profitable traders on fomo.family
+2. Monitor their trades in real-time via the alerts WebSocket
+3. Copy their buys with proper risk management
+4. Track performance and only keep copying winners
+
+API: https://api.fomoapi.io
+Free tier: 250,000 credits/month
+"""
+
+import logging
+import asyncio
+import json
+import aiohttp
+from datetime import datetime, timezone, timedelta
+
+from database.db import Database
+from core.market_data import MarketData
+from core.token_checker import TokenChecker
+from core.risk_manager import RiskManager
+from core.paper_trader import PaperTrader
+from config import settings
+
+logger = logging.getLogger(__name__)
+
+FOMO_API = "https://api.fomoapi.io"
+FOMO_WS = "wss://api.fomoapi.io/ws/alerts"
+# Free demo key from fomoapi.io homepage — get your own at fomoapi.io/dashboard
+FOMO_API_KEY = getattr(settings, "FOMO_API_KEY", "") or "fapi_94b6ee2400a462a2304dacdb14b256af4e5cac8502533b11e7304bcccde3eb1f"
+
+LEADERBOARD_WINDOWS = ["24h", "7d", "30d"]
+
+
+class AutoTrader:
+    """
+    FOMO Elite Trader Copy Trading Engine.
+    
+    Connects to fomo.family's data API to find and copy the best traders.
+    Uses both REST (leaderboard + trades) and WebSocket (real-time alerts).
+    """
+
+    def __init__(self, db: Database, market_data: MarketData, token_checker: TokenChecker,
+                 risk_manager: RiskManager, paper_trader: PaperTrader):
+        self.db = db
+        self.market_data = market_data
+        self.token_checker = token_checker
+        self.risk_manager = risk_manager
+        self.paper_trader = paper_trader
+        self._session = None
+
+        # Elite traders from fomo.family leaderboard
+        self._elite_traders = {}     # {handle: {pnl, trades, volume, ...}}
+        self._known_trades = set()   # Set of trade IDs we've already seen
+        self._traded_tokens = set()  # Tokens we've already paper-traded
+        self._scan_count = 0
+        self._ws_connected = False
+        self._last_leaderboard_refresh = None
+        self._notify_fn = None       # Set by main.py for Telegram notifications
+
+    def _headers(self):
+        return {"Authorization": f"Bearer {FOMO_API_KEY}", "Accept": "application/json"}
+
+    async def _get_session(self):
+        if self._session is None or self._session.closed:
+            self._session = aiohttp.ClientSession(headers=self._headers())
+        return self._session
+
+    # ──────────────────────────────────────────────
+    #  1. LEADERBOARD — Find elite traders
+    # ──────────────────────────────────────────────
+
+    async def refresh_leaderboard(self):
+        """Fetch fomo.family leaderboard and identify elite traders."""
+        logger.info("Fetching FOMO leaderboard...")
+        session = await self._get_session()
+        all_traders = {}
+
+        for window in LEADERBOARD_WINDOWS:
+            try:
+                url = f"{FOMO_API}/v2/leaderboard/{window}"
+                async with session.get(url, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+                    if resp.status != 200:
+                        body = await resp.text()
+                        logger.warning("Leaderboard %s: HTTP %d - %s", window, resp.status, body[:200])
+                        continue
+
+                    data = await resp.json()
+                    traders = data.get("traders", [])
+
+                    if not isinstance(traders, list):
+                        logger.warning("Leaderboard %s: unexpected format: %s", window, type(traders))
+                        continue
+
+                    for t in traders:
+                        handle = t.get("handle", "")
+                        if not handle:
+                            continue
+
+                        pnl = float(t.get("pnlUsd", 0) or t.get("pnl", 0) or 0)
+                        volume = float(t.get("volumeUsd", 0) or t.get("volume", 0) or 0)
+                        trade_count = int(t.get("trades", 0) or 0)
+                        followers = int(t.get("followers", 0) or 0)
+                        display_name = t.get("displayName", "") or handle
+
+                        # Wallets
+                        wallets = t.get("wallets", {})
+                        sol_wallet = wallets.get("solana", "") if isinstance(wallets, dict) else ""
+                        evm_wallet = wallets.get("evm", "") if isinstance(wallets, dict) else ""
+
+                        # Only track profitable traders with real activity
+                        if pnl > 0 and trade_count >= 3:
+                            if handle not in all_traders or all_traders[handle]["pnl"] < pnl:
+                                all_traders[handle] = {
+                                    "handle": handle,
+                                    "display_name": display_name,
+                                    "pnl": pnl,
+                                    "volume": volume,
+                                    "trades": trade_count,
+                                    "followers": followers,
+                                    "window": window,
+                                    "sol_wallet": sol_wallet,
+                                    "evm_wallet": evm_wallet,
+                                    "avatar": t.get("avatar", ""),
+                                }
+
+                logger.info("Leaderboard %s: %d profitable traders", window, 
+                           sum(1 for h, t in all_traders.items() if t["window"] == window))
+                await asyncio.sleep(0.5)
+
+            except Exception as e:
+                logger.error("Leaderboard %s error: %s", window, e)
+
+        self._elite_traders = all_traders
+        self._last_leaderboard_refresh = datetime.now(timezone.utc)
+
+        # Log top 5
+        sorted_traders = sorted(all_traders.values(), key=lambda t: t["pnl"], reverse=True)
+        logger.info("Found %d elite traders on FOMO. Top 5:", len(sorted_traders))
+        for i, t in enumerate(sorted_traders[:5], 1):
+            logger.info("  #%d @%s | PnL: $%.0f | Trades: %d | Followers: %d",
+                        i, t["handle"], t["pnl"], t["trades"], t["followers"])
+
+        return len(all_traders)
+
+    # ──────────────────────────────────────────────
+    #  2. POLL TRADES — Check what elite traders are buying
+    # ──────────────────────────────────────────────
+
+    async def run_scan(self) -> list[dict]:
+        """
+        Main scan loop:
+        1. Refresh leaderboard every 30 min
+        2. Check recent trades of top traders
+        3. Copy new buys that pass safety checks
+        """
+        self._scan_count += 1
+        actions = []
+
+        try:
+            portfolio = await self.db.get_portfolio()
+            if not portfolio:
+                return actions
+
+            open_trades = await self.db.get_open_trades()
+            if len(open_trades) >= settings.MAX_OPEN_POSITIONS:
+                return actions
+
+            held_tokens = {t["token_address"] for t in open_trades}
+
+            # Refresh leaderboard every 30 minutes
+            now = datetime.now(timezone.utc)
+            if (self._last_leaderboard_refresh is None or
+                (now - self._last_leaderboard_refresh).total_seconds() > 1800):
+                await self.refresh_leaderboard()
+
+            if not self._elite_traders:
+                logger.warning("No elite traders found on FOMO leaderboard")
+                return actions
+
+            # Check recent trades from top traders
+            sorted_traders = sorted(
+                self._elite_traders.values(), key=lambda t: t["pnl"], reverse=True
+            )
+
+            new_buys = []
+            for trader in sorted_traders[:15]:  # Check top 15 per scan
+                try:
+                    buys = await self._fetch_trader_trades(trader)
+                    new_buys.extend(buys)
+                except Exception as e:
+                    logger.error("Error fetching trades for @%s: %s", trader["handle"], e)
+                await asyncio.sleep(0.3)
+
+            if not new_buys:
+                logger.debug("Scan #%d: No new buys from elite traders", self._scan_count)
+                return actions
+
+            logger.info("Scan #%d: Found %d new buys from elite traders!", self._scan_count, len(new_buys))
+
+            # Copy the best ones
+            for buy in new_buys:
+                token_addr = buy["token_address"]
+                if token_addr in held_tokens or token_addr in self._traded_tokens:
+                    continue
+
+                result = await self._copy_trade(buy, portfolio)
+                if result:
+                    actions.append(result)
+                    held_tokens.add(token_addr)
+                    portfolio = await self.db.get_portfolio()
+                    open_trades = await self.db.get_open_trades()
+                    if len(open_trades) >= settings.MAX_OPEN_POSITIONS:
+                        break
+
+        except Exception as e:
+            logger.error("Scan error: %s", e, exc_info=True)
+
+        return actions
+
+    async def _fetch_trader_trades(self, trader: dict) -> list[dict]:
+        """Fetch recent trades for a fomo.family trader."""
+        new_buys = []
+        handle = trader["handle"]
+
+        try:
+            session = await self._get_session()
+            url = f"{FOMO_API}/v2/users/{handle}/trades"
+
+            async with session.get(url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                if resp.status != 200:
+                    return []
+
+                data = await resp.json()
+                trades = data.get("trades", [])
+
+                if not isinstance(trades, list):
+                    return []
+
+                for trade in trades[:10]:
+                    trade_id = trade.get("tradeId", "")
+                    status = trade.get("status", "")
+                    token_info = trade.get("token", {})
+                    token_addr = token_info.get("address", "")
+                    token_symbol = token_info.get("symbol", "")
+                    chain = trade.get("chain", "solana")
+
+                    if not token_addr:
+                        continue
+
+                    if status != "open":
+                        continue
+
+                    trade_key = f"{handle}:{token_addr}:{trade_id}"
+                    if trade_key in self._known_trades:
+                        continue
+                    self._known_trades.add(trade_key)
+
+                    created_at = trade.get("createdAt", "")
+                    if created_at:
+                        try:
+                            trade_time = datetime.fromisoformat(str(created_at).replace('Z', '+00:00'))
+                            age = (datetime.now(timezone.utc) - trade_time).total_seconds()
+                            if age > 900:
+                                continue
+                        except Exception:
+                            pass
+
+                    cost = float(trade.get("costBasisUsd", 0) or 0)
+
+                    new_buys.append({
+                        "token_address": token_addr,
+                        "token_symbol": token_symbol,
+                        "chain": chain if chain else "solana",
+                        "trader_handle": handle,
+                        "trader_pnl": trader["pnl"],
+                        "trader_trades": trader["trades"],
+                        "trader_followers": trader["followers"],
+                        "trade_id": trade_id,
+                        "amount_usd": cost,
+                    })
+
+                    logger.info(
+                        "NEW BUY: @%s (PnL: $%.0f, %d followers) bought %s ($%.2f)",
+                        handle, trader["pnl"], trader["followers"],
+                        token_symbol or token_addr[:12], cost
+                    )
+
+        except Exception as e:
+            logger.error("Fetch trades @%s: %s", handle, e)
+
+        return new_buys
+
+    # ──────────────────────────────────────────────
+    #  3. WEBSOCKET — Real-time trade feed
+    # ──────────────────────────────────────────────
+
+    async def start_realtime_feed(self):
+        """Connect to FOMO's WebSocket for real-time trade alerts."""
+        while True:
+            try:
+                logger.info("Connecting to FOMO real-time feed...")
+                session = await self._get_session()
+
+                async with session.ws_connect(
+                    FOMO_WS,
+                    headers=self._headers(),
+                    timeout=15,
+                    heartbeat=30
+                ) as ws:
+                    self._ws_connected = True
+                    logger.info("Connected to FOMO real-time alerts!")
+
+                    async for msg in ws:
+                        if msg.type == aiohttp.WSMsgType.TEXT:
+                            await self._handle_ws_alert(msg.data)
+                        elif msg.type == aiohttp.WSMsgType.ERROR:
+                            logger.error("WebSocket error: %s", ws.exception())
+                            break
+                        elif msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSING):
+                            break
+
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.warning("WebSocket disconnected: %s. Reconnecting in 30s...", e)
+                self._ws_connected = False
+                await asyncio.sleep(30)
+
+    async def _handle_ws_alert(self, raw: str):
+        """Process a real-time alert from the FOMO WebSocket."""
+        try:
+            alert = json.loads(raw)
+
+            # Extract alert type
+            alert_type = (alert.get("type", "") or alert.get("action", "")).lower()
+
+            # Only process buy alerts
+            if alert_type not in ("buy", "swap", "trade", "alert", ""):
+                return
+
+            # Check if the trader is one of our elite traders
+            handle = alert.get("trader") or alert.get("handle") or alert.get("username", "")
+            if handle and handle in self._elite_traders:
+                token_addr = alert.get("token_address") or alert.get("mint") or alert.get("contract", "")
+                if not token_addr:
+                    return
+
+                if token_addr in self._traded_tokens:
+                    return
+
+                token_symbol = alert.get("token_symbol") or alert.get("symbol", "")
+                trader = self._elite_traders[handle]
+
+                logger.info("REAL-TIME: @%s buying %s!", handle, token_symbol or token_addr[:12])
+
+                buy = {
+                    "token_address": token_addr,
+                    "token_symbol": token_symbol,
+                    "chain": alert.get("chain", "solana"),
+                    "trader_handle": handle,
+                    "trader_pnl": trader["pnl"],
+                    "trader_trades": trader["trades"],
+                    "trader_followers": trader["followers"],
+                    "trade_id": alert.get("id", ""),
+                    "amount_usd": float(alert.get("amount_usd", 0) or 0),
+                }
+
+                portfolio = await self.db.get_portfolio()
+                open_trades = await self.db.get_open_trades()
+                held = {t["token_address"] for t in open_trades}
+
+                if (portfolio and
+                    len(open_trades) < settings.MAX_OPEN_POSITIONS and
+                    token_addr not in held):
+
+                    result = await self._copy_trade(buy, portfolio)
+                    if result and self._notify_fn:
+                        try:
+                            await self._notify_fn(result)
+                        except Exception as e:
+                            logger.error("Notification error: %s", e)
+
+        except json.JSONDecodeError:
+            pass
+        except Exception as e:
+            logger.error("WebSocket alert error: %s", e)
+
+    # ──────────────────────────────────────────────
+    #  4. TRADE EXECUTION
+    # ──────────────────────────────────────────────
+
+    async def _copy_trade(self, buy: dict, portfolio: dict) -> dict | None:
+        """Execute a paper trade copying an elite trader's buy."""
+        token_addr = buy["token_address"]
+        chain = buy.get("chain", "solana")
+
+        try:
+            # Get current price
+            price_data = await self.market_data.get_token_price(token_addr, chain)
+            if not price_data or price_data.get("price_usd", 0) <= 0:
+                logger.info("SKIP: No price for %s", buy.get("token_symbol", token_addr[:12]))
+                return None
+
+            entry_price = price_data["price_usd"]
+            symbol = price_data.get("symbol") or buy.get("token_symbol") or "UNKNOWN"
+            liquidity = price_data.get("liquidity_usd", 0)
+
+            # Safety check
+            safety = await self.token_checker.check_token_safety(token_addr, chain)
+            if safety["is_honeypot"]:
+                logger.info("SKIP %s: HONEYPOT", symbol)
+                return None
+            if not safety["is_safe"] and safety["risk_level"] == "HIGH":
+                logger.info("SKIP %s: High risk", symbol)
+                return None
+
+            # Map trader quality to trust score
+            # More followers + higher PnL = higher trust
+            followers = buy.get("trader_followers", 0)
+            pnl = buy.get("trader_pnl", 0)
+
+            if pnl > 10000 and followers > 100:
+                trust_score = 85
+            elif pnl > 5000 and followers > 50:
+                trust_score = 78
+            elif pnl > 1000:
+                trust_score = 72
+            elif pnl > 500:
+                trust_score = 65
+            else:
+                trust_score = 62
+
+            # Position sizing & risk management
+            current_balance = portfolio["current_balance"]
+            position_size = self.risk_manager.calculate_position_size(trust_score, current_balance)
+            if position_size <= 0:
+                return None
+
+            sl_price = self.risk_manager.get_stop_loss_price(entry_price, trust_score)
+            tp_price = self.risk_manager.get_take_profit_price(entry_price, trust_score)
+
+            # Record trader in our DB
+            trader = await self.db.get_or_create_trader(
+                telegram_user_id=buy["trader_handle"],
+                username=buy["trader_handle"],
+                display_name=f"FOMO: @{buy['trader_handle']}",
+                channel_id="fomo.family"
+            )
+
+            # Record signal
+            signal_id = await self.db.add_signal(
+                trader_id=trader["id"],
+                message_id=0,
+                channel_id="fomo.family",
+                token_address=token_addr,
+                token_symbol=symbol,
+                chain=chain,
+                action="BUY",
+                entry_price=entry_price,
+                is_honeypot=False,
+                liquidity_usd=liquidity,
+                raw_message=(
+                    f"FOMO copy: @{buy['trader_handle']} "
+                    f"(PnL:${pnl:.0f}, {followers} followers) "
+                    f"bought {symbol}"
+                )
+            )
+
+            # Open paper trade
+            trade_id = await self.paper_trader.open_position(
+                signal_id=signal_id,
+                trader_id=trader["id"],
+                token_address=token_addr,
+                token_symbol=symbol,
+                chain=chain,
+                entry_price=entry_price,
+                position_size_usd=position_size,
+                stop_loss_price=sl_price,
+                take_profit_price=tp_price
+            )
+
+            self._traded_tokens.add(token_addr)
+
+            sl_pct = ((sl_price - entry_price) / entry_price) * 100
+            tp_pct = ((tp_price - entry_price) / entry_price) * 100
+
+            logger.info(
+                "COPY TRADE #%d: %s bought by @%s (PnL:$%.0f) | $%.10f | "
+                "Size:$%.2f | SL:%.1f%% | TP:+%.1f%%",
+                trade_id, symbol, buy["trader_handle"], pnl,
+                entry_price, position_size, sl_pct, tp_pct
+            )
+
+            return {
+                "action": "TRADE_OPENED",
+                "trade_id": trade_id,
+                "token_symbol": symbol,
+                "token_address": token_addr,
+                "entry_price": entry_price,
+                "position_size": position_size,
+                "trust_score": trust_score,
+                "trader_name": f"FOMO: @{buy['trader_handle']}",
+                "details": (
+                    f"Copied @{buy['trader_handle']} from fomo.family\n"
+                    f"PnL: ${pnl:.0f} | Followers: {followers}\n"
+                    f"BUY {symbol} at ${entry_price:.10f}\n"
+                    f"Size: ${position_size:.2f} | SL: {sl_pct:.1f}% | TP: +{tp_pct:.1f}%"
+                ),
+            }
+
+        except Exception as e:
+            logger.error("Copy trade error for %s: %s", token_addr[:12], e, exc_info=True)
+            return None
+
+    # ──────────────────────────────────────────────
+    #  Stats
+    # ──────────────────────────────────────────────
+
+    async def close(self):
+        if self._session and not self._session.closed:
+            await self._session.close()
+
+    def get_stats(self) -> dict:
+        return {
+            "scan_count": self._scan_count,
+            "elite_traders": len(self._elite_traders),
+            "tokens_traded": len(self._traded_tokens),
+            "trades_seen": len(self._known_trades),
+            "ws_connected": self._ws_connected,
+        }

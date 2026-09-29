@@ -1,0 +1,259 @@
+"""
+FOMO Copy Trading Bot — Main Entry Point
+Runs the fully autonomous elite trader copy-trading system.
+"""
+
+import asyncio
+import logging
+import os
+import sys
+
+os.makedirs("data", exist_ok=True)
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+    handlers=[
+        logging.StreamHandler(sys.stdout),
+        logging.FileHandler("data/fomo_bot.log", mode="a", encoding="utf-8"),
+    ]
+)
+logger = logging.getLogger("FOMO")
+
+from config import settings
+from database.db import Database
+from core.market_data import MarketData
+from core.token_checker import TokenChecker
+from core.signal_parser import SignalParser
+from core.trader_scorer import TraderScorer
+from core.risk_manager import RiskManager
+from core.paper_trader import PaperTrader
+from core.copy_engine import CopyEngine
+from core.signal_listener import SignalListener
+from core.auto_trader import AutoTrader
+from bot.telegram_bot import TelegramControlBot
+
+
+BANNER = """
+===========================================================
+    FOMO COPY TRADING BOT
+    Copy Elite Traders | Auto Trade | Stay Profitable
+    
+    Mode: PAPER TRADING (Autonomous)
+===========================================================
+"""
+
+
+async def auto_trade_loop(auto_trader: AutoTrader, notify_fn):
+    """Background: Every 3 minutes, scan for elite trader buys and copy them."""
+    logger.info("Auto-trader started (scans every 3 minutes)")
+
+    # Initial delay to let everything initialize
+    await asyncio.sleep(10)
+
+    while True:
+        try:
+            actions = await auto_trader.run_scan()
+
+            for action in actions:
+                logger.info("AUTO: %s %s at $%.10f (Size: $%.2f)",
+                            action.get("action"), action.get("token_symbol"),
+                            action.get("entry_price", 0), action.get("position_size", 0))
+
+                # Send Telegram notification
+                if notify_fn:
+                    try:
+                        await notify_fn(action)
+                    except Exception as e:
+                        logger.error("Notification error: %s", e)
+
+            stats = auto_trader.get_stats()
+            if actions:
+                logger.info("Scan complete: %d trades | Tracking %d elite traders | %d tokens traded total",
+                            len(actions), stats.get("elite_traders", 0), stats.get("tokens_traded", 0))
+
+            await asyncio.sleep(180)  # 3 minutes between scans
+
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            logger.error("Auto-trade loop error: %s", e, exc_info=True)
+            await asyncio.sleep(60)
+
+
+async def price_update_loop(trader_scorer: TraderScorer, market_data: MarketData):
+    """Background: Every 5 minutes, update signal prices and recalculate trader scores."""
+    logger.info("Price update loop started (every 5 minutes)")
+    while True:
+        try:
+            await asyncio.sleep(300)
+            updated = await trader_scorer.update_all_signal_prices(market_data)
+            if updated > 0:
+                logger.info("Updated prices for %d signals", updated)
+            await trader_scorer.update_all_trader_scores()
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            logger.error("Price update error: %s", e)
+            await asyncio.sleep(60)
+
+
+async def position_check_loop(paper_trader: PaperTrader, bot: TelegramControlBot):
+    """Background: Every 60 seconds, check SL/TP/trailing stops on open positions."""
+    logger.info("Position checker started (every 60 seconds)")
+    while True:
+        try:
+            await asyncio.sleep(60)
+            closed = await paper_trader.check_and_close_positions()
+            for trade in closed:
+                pnl_sign = "+" if trade["pnl_usd"] >= 0 else ""
+                logger.info(
+                    "CLOSED: %s | PnL: %s$%.2f (%s%.1f%%) | %s",
+                    trade["token_symbol"], pnl_sign, trade["pnl_usd"],
+                    pnl_sign, trade["pnl_pct"], trade["status"]
+                )
+                await bot.send_trade_close_notification(trade)
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            logger.error("Position check error: %s", e)
+            await asyncio.sleep(30)
+
+
+async def main():
+    print(BANNER)
+    logger.info("Starting FOMO Copy Trading Bot...")
+
+    if not settings.TELEGRAM_BOT_TOKEN:
+        logger.error("TELEGRAM_BOT_TOKEN not set! Set it in .env")
+        return
+
+    # Initialize database
+    logger.info("Initializing database...")
+    db = Database()
+    await db.init_db()
+    await db.init_portfolio(settings.PAPER_TRADING_BALANCE)
+    logger.info("Database ready")
+
+    # Initialize all components
+    market_data = MarketData()
+    token_checker = TokenChecker(market_data)
+    signal_parser = SignalParser()
+    trader_scorer = TraderScorer(db)
+    risk_manager = RiskManager(db)
+    paper_trader = PaperTrader(db, market_data)
+
+    copy_engine = CopyEngine(
+        db=db, market_data=market_data, token_checker=token_checker,
+        signal_parser=signal_parser, trader_scorer=trader_scorer,
+        risk_manager=risk_manager, paper_trader=paper_trader
+    )
+
+    # Auto Trader — the core autonomous engine
+    auto_trader = AutoTrader(
+        db=db, market_data=market_data, token_checker=token_checker,
+        risk_manager=risk_manager, paper_trader=paper_trader
+    )
+
+    # Telegram Bot for dashboard + notifications
+    bot = TelegramControlBot(db, paper_trader, trader_scorer)
+    bot.market_data = market_data
+    bot.token_checker = token_checker
+    bot.signal_parser = signal_parser
+    bot.risk_manager = risk_manager
+    bot.copy_engine = copy_engine
+    bot.auto_trader = auto_trader  # Give bot access to auto-trader stats
+    event_callback = bot.set_event_callback()
+
+    # Signal Listener (for channels where bot is admin)
+    listener = SignalListener(copy_engine, on_event_callback=event_callback)
+
+    portfolio = await db.get_portfolio()
+    logger.info("-------------------------------------------")
+    logger.info("  FOMO Copy Trading Bot - READY")
+    logger.info("  Mode: AUTONOMOUS PAPER TRADING")
+    logger.info("  Balance: $%.2f", portfolio["current_balance"] if portfolio else settings.PAPER_TRADING_BALANCE)
+    logger.info("  Max Risk/Trade: %s%%", settings.MAX_RISK_PER_TRADE_PCT)
+    logger.info("  Max Positions: %d", settings.MAX_OPEN_POSITIONS)
+    logger.info("  Trailing Stop: Activates at +%s%%", settings.TRAILING_STOP_ACTIVATION_PCT)
+    logger.info("  Daily Loss Limit: %s%%", settings.MAX_DAILY_LOSS_PCT)
+    logger.info("-------------------------------------------")
+
+    # Build Telegram bot
+    from telegram.ext import Application, CommandHandler
+    app = Application.builder().token(settings.TELEGRAM_BOT_TOKEN).build()
+
+    commands = [
+        ("start", bot._cmd_start),
+        ("help", bot._cmd_help),
+        ("status", bot._cmd_status),
+        ("portfolio", bot._cmd_portfolio),
+        ("traders", bot._cmd_traders),
+        ("trades", bot._cmd_trades),
+        ("pnl", bot._cmd_pnl),
+        ("positions", bot._cmd_positions),
+        ("leaderboard", bot._cmd_leaderboard),
+        ("test", bot._cmd_test),
+        ("check", bot._cmd_check),
+        ("price", bot._cmd_price),
+    ]
+    for cmd_name, handler in commands:
+        app.add_handler(CommandHandler(cmd_name, handler))
+
+    # Signal listener for manual channel monitoring
+    app.add_handler(listener.get_handler())
+    bot.app = app
+
+    # Give auto_trader the notification callback for real-time WebSocket trades
+    auto_trader._notify_fn = event_callback
+
+    # Start background tasks
+    tasks = [
+        asyncio.create_task(auto_trade_loop(auto_trader, event_callback), name="auto_trader"),
+        asyncio.create_task(auto_trader.start_realtime_feed(), name="fomo_ws_feed"),
+        asyncio.create_task(price_update_loop(trader_scorer, market_data), name="price_updater"),
+        asyncio.create_task(position_check_loop(paper_trader, bot), name="position_checker"),
+    ]
+
+    logger.info("Starting Telegram bot + Auto Trader...")
+    logger.info("The bot will now AUTOMATICALLY find and copy elite traders!")
+    logger.info("Send /start to your bot on Telegram to see the dashboard.")
+
+    try:
+        await app.initialize()
+        await app.start()
+        await app.updater.start_polling(drop_pending_updates=True)
+        logger.info("Bot is LIVE! Auto-trading started.")
+        await asyncio.Event().wait()
+
+    except KeyboardInterrupt:
+        logger.info("Shutting down...")
+    except Exception as e:
+        logger.error("Fatal error: %s", e, exc_info=True)
+    finally:
+        for task in tasks:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+        try:
+            await app.updater.stop()
+            await app.stop()
+            await app.shutdown()
+        except Exception:
+            pass
+
+        await auto_trader.close()
+        await market_data.close()
+        await token_checker.close()
+        logger.info("FOMO Copy Trading Bot stopped.")
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        print("\nGoodbye!")

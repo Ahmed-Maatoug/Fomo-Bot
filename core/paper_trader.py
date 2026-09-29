@@ -1,0 +1,297 @@
+"""
+FOMO Copy Trading Bot — Paper Trader
+Simulates trades with:
+- Realistic slippage (0.5-1.5%)
+- Trailing stop losses (lock in profits)
+- Time-based position expiry (6h default)
+- Proper portfolio tracking
+"""
+
+import logging
+import random
+from datetime import datetime, timezone, timedelta
+
+from database.db import Database
+from core.market_data import MarketData
+from config import settings
+
+logger = logging.getLogger(__name__)
+
+
+class PaperTrader:
+    """Paper trading engine with professional-grade risk management."""
+
+    def __init__(self, db: Database, market_data: MarketData):
+        self.db = db
+        self.market_data = market_data
+        # Track highest prices for trailing stops: {trade_id: highest_price}
+        self._highest_prices = {}
+
+    async def open_position(self, signal_id: int, trader_id: int, token_address: str,
+                             token_symbol: str, chain: str, entry_price: float,
+                             position_size_usd: float, stop_loss_price: float,
+                             take_profit_price: float) -> int:
+        """
+        Open a paper trade with realistic slippage.
+        Returns the trade ID.
+        """
+        # Apply realistic slippage (0.5-1.5% worse entry for buys)
+        slippage_pct = random.uniform(0.5, 1.5) / 100
+        slipped_entry = entry_price * (1 + slippage_pct)
+
+        # Adjust SL and TP for slipped entry (maintain the same % distances)
+        sl_distance_pct = (entry_price - stop_loss_price) / entry_price
+        tp_distance_pct = (take_profit_price - entry_price) / entry_price
+        adjusted_sl = slipped_entry * (1 - sl_distance_pct)
+        adjusted_tp = slipped_entry * (1 + tp_distance_pct)
+
+        logger.info(
+            "OPEN: %s | Entry: $%.10f (slipped %.2f%%) | Size: $%.2f | SL: $%.10f | TP: $%.10f",
+            token_symbol, slipped_entry, slippage_pct * 100, position_size_usd,
+            adjusted_sl, adjusted_tp
+        )
+
+        trade_id = await self.db.add_paper_trade(
+            signal_id=signal_id,
+            trader_id=trader_id,
+            token_address=token_address,
+            token_symbol=token_symbol,
+            chain=chain,
+            entry_price=slipped_entry,
+            position_size_usd=position_size_usd,
+            stop_loss_price=adjusted_sl,
+            take_profit_price=adjusted_tp
+        )
+
+        # Initialize highest price tracking for trailing stop
+        self._highest_prices[trade_id] = slipped_entry
+
+        # Deduct from portfolio
+        portfolio = await self.db.get_portfolio()
+        if portfolio:
+            new_balance = portfolio["current_balance"] - position_size_usd
+            await self.db.update_portfolio(
+                current_balance=new_balance,
+                total_trades=portfolio["total_trades"],
+                winning_trades=portfolio["winning_trades"],
+                total_pnl_usd=portfolio["total_pnl_usd"],
+                total_pnl_pct=portfolio["total_pnl_pct"]
+            )
+
+        return trade_id
+
+    async def check_and_close_positions(self) -> list[dict]:
+        """
+        Check all open positions against current prices.
+        Implements:
+        1. Stop Loss check
+        2. Take Profit check
+        3. Trailing Stop (move SL up as price rises)
+        4. Time-based expiry (close after POSITION_TIMEOUT_HOURS)
+        """
+        open_trades = await self.db.get_open_trades()
+        closed_positions = []
+        now = datetime.now(timezone.utc)
+
+        for trade in open_trades:
+            try:
+                # Fetch current price
+                price_data = await self.market_data.get_token_price(
+                    trade["token_address"], trade["chain"]
+                )
+
+                if not price_data:
+                    logger.warning("No price for %s", trade["token_symbol"])
+                    continue
+
+                current_price = price_data["price_usd"]
+                entry_price = trade["entry_price"]
+                position_size = trade["position_size_usd"]
+                trade_id = trade["id"]
+
+                # Calculate current unrealized PnL
+                price_change_pct = ((current_price - entry_price) / entry_price) * 100
+
+                # ── Trailing Stop Logic ─────────────────
+                highest = self._highest_prices.get(trade_id, entry_price)
+
+                if current_price > highest:
+                    self._highest_prices[trade_id] = current_price
+                    highest = current_price
+
+                # Activate trailing stop when price is up by activation threshold
+                activation_pct = settings.TRAILING_STOP_ACTIVATION_PCT
+                trail_distance_pct = settings.TRAILING_STOP_DISTANCE_PCT
+
+                if highest > entry_price * (1 + activation_pct / 100):
+                    # Trail is active — move SL up
+                    trailing_sl = highest * (1 - trail_distance_pct / 100)
+
+                    # Only move SL up, never down
+                    if trailing_sl > trade["stop_loss_price"]:
+                        trade["stop_loss_price"] = trailing_sl
+                        logger.info(
+                            "TRAIL: %s SL moved up to $%.10f (highest: $%.10f, +%.1f%%)",
+                            trade["token_symbol"], trailing_sl, highest, 
+                            ((highest - entry_price) / entry_price) * 100
+                        )
+
+                # ── Check Stop Loss ─────────────────────
+                if current_price <= trade["stop_loss_price"]:
+                    pnl_pct = ((trade["stop_loss_price"] - entry_price) / entry_price) * 100
+                    pnl_usd = position_size * (pnl_pct / 100)
+
+                    close_status = "CLOSED_SL"
+                    # If SL was trailed above entry, it's actually a profitable trailing stop
+                    if trade["stop_loss_price"] > entry_price:
+                        close_status = "CLOSED_TRAIL"
+
+                    closed_info = await self._close_trade(
+                        trade, trade["stop_loss_price"], pnl_usd, pnl_pct, close_status
+                    )
+                    closed_positions.append(closed_info)
+                    continue
+
+                # ── Check Take Profit ───────────────────
+                if current_price >= trade["take_profit_price"]:
+                    pnl_pct = ((trade["take_profit_price"] - entry_price) / entry_price) * 100
+                    pnl_usd = position_size * (pnl_pct / 100)
+
+                    closed_info = await self._close_trade(
+                        trade, trade["take_profit_price"], pnl_usd, pnl_pct, "CLOSED_TP"
+                    )
+                    closed_positions.append(closed_info)
+                    continue
+
+                # ── Time-based Expiry ───────────────────
+                opened_at_str = trade.get("opened_at")
+                if opened_at_str:
+                    try:
+                        if isinstance(opened_at_str, str):
+                            try:
+                                opened_at = datetime.fromisoformat(opened_at_str.replace('Z', '+00:00'))
+                            except ValueError:
+                                opened_at = datetime.strptime(opened_at_str, "%Y-%m-%d %H:%M:%S")
+                                opened_at = opened_at.replace(tzinfo=timezone.utc)
+                        else:
+                            opened_at = opened_at_str
+
+                        if opened_at.tzinfo is None:
+                            opened_at = opened_at.replace(tzinfo=timezone.utc)
+
+                        timeout = timedelta(hours=settings.POSITION_TIMEOUT_HOURS)
+                        if now - opened_at >= timeout:
+                            # Close at current market price
+                            pnl_pct = price_change_pct
+                            pnl_usd = position_size * (pnl_pct / 100)
+
+                            closed_info = await self._close_trade(
+                                trade, current_price, pnl_usd, pnl_pct, "CLOSED_TIMEOUT"
+                            )
+                            closed_positions.append(closed_info)
+                            logger.info(
+                                "TIMEOUT: %s closed after %.0fh | PnL: $%.2f (%.1f%%)",
+                                trade["token_symbol"], settings.POSITION_TIMEOUT_HOURS,
+                                pnl_usd, pnl_pct
+                            )
+                            continue
+                    except Exception as e:
+                        logger.warning("Error parsing opened_at for trade %d: %s", trade_id, e)
+
+            except Exception as e:
+                logger.error("Error checking position %s: %s",
+                             trade.get("token_symbol", "?"), e)
+                continue
+
+        return closed_positions
+
+    async def _close_trade(self, trade: dict, exit_price: float, pnl_usd: float,
+                            pnl_pct: float, status: str) -> dict:
+        """Close a trade and update portfolio."""
+        trade_id = trade["id"]
+
+        await self.db.close_paper_trade(trade_id, exit_price, pnl_usd, pnl_pct, status)
+
+        # Clean up trailing stop tracking
+        self._highest_prices.pop(trade_id, None)
+
+        # Update portfolio: return position + PnL to balance
+        portfolio = await self.db.get_portfolio()
+        if portfolio:
+            position_size = trade["position_size_usd"]
+            new_balance = portfolio["current_balance"] + position_size + pnl_usd
+
+            # Recalculate stats from all closed trades
+            all_trades = await self.db.get_all_trades(limit=1000)
+            closed_trades = [t for t in all_trades if t["status"] != "OPEN"]
+            total_closed = len(closed_trades)
+            winning_closed = sum(1 for t in closed_trades if t["pnl_usd"] > 0)
+            total_pnl = sum(t["pnl_usd"] for t in closed_trades)
+            initial = portfolio["initial_balance"]
+            total_pnl_pct = (total_pnl / initial * 100) if initial > 0 else 0
+
+            await self.db.update_portfolio(
+                current_balance=new_balance,
+                total_trades=total_closed,
+                winning_trades=winning_closed,
+                total_pnl_usd=total_pnl,
+                total_pnl_pct=total_pnl_pct
+            )
+
+        result_tag = "WIN" if pnl_usd >= 0 else "LOSS"
+        pnl_sign = "+" if pnl_usd >= 0 else ""
+        logger.info(
+            "%s: %s | Exit: $%.10f | PnL: %s$%.2f (%s%.1f%%) | %s",
+            result_tag, trade["token_symbol"], exit_price,
+            pnl_sign, pnl_usd, pnl_sign, pnl_pct, status
+        )
+
+        return {
+            "trade_id": trade_id,
+            "token_symbol": trade["token_symbol"],
+            "token_address": trade["token_address"],
+            "entry_price": trade["entry_price"],
+            "exit_price": exit_price,
+            "pnl_usd": pnl_usd,
+            "pnl_pct": pnl_pct,
+            "status": status,
+            "position_size": trade["position_size_usd"],
+            "trader_name": trade.get("display_name", "Unknown"),
+        }
+
+    async def get_portfolio_summary_async(self) -> dict:
+        """Get comprehensive portfolio summary."""
+        portfolio = await self.db.get_portfolio()
+        open_trades = await self.db.get_open_trades()
+
+        if not portfolio:
+            return {
+                "initial_balance": settings.PAPER_TRADING_BALANCE,
+                "current_balance": settings.PAPER_TRADING_BALANCE,
+                "total_pnl_usd": 0, "total_pnl_pct": 0,
+                "total_trades": 0, "winning_trades": 0,
+                "win_rate": 0, "open_positions": 0,
+                "open_positions_value": 0, "allocated_capital": 0,
+            }
+
+        allocated = sum(t["position_size_usd"] for t in open_trades)
+        win_rate = 0
+        if portfolio["total_trades"] > 0:
+            win_rate = (portfolio["winning_trades"] / portfolio["total_trades"]) * 100
+
+        return {
+            "initial_balance": portfolio["initial_balance"],
+            "current_balance": portfolio["current_balance"],
+            "total_pnl_usd": portfolio["total_pnl_usd"],
+            "total_pnl_pct": portfolio["total_pnl_pct"],
+            "total_trades": portfolio["total_trades"],
+            "winning_trades": portfolio["winning_trades"],
+            "win_rate": win_rate,
+            "open_positions": len(open_trades),
+            "open_positions_value": allocated,
+            "allocated_capital": allocated,
+        }
+
+    async def get_open_positions_async(self) -> list[dict]:
+        """Get all open positions."""
+        return await self.db.get_open_trades()
