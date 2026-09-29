@@ -82,6 +82,34 @@ async def auto_trade_loop(auto_trader: AutoTrader, notify_fn):
             await asyncio.sleep(60)
 
 
+from aiohttp import web
+
+async def start_health_server(port: int, db: Database):
+    """Lightweight HTTP server for cloud health checks (Render, Koyeb, etc.)."""
+    async def handle_ping(request):
+        try:
+            portfolio = await db.get_portfolio()
+            return web.json_response({
+                "status": "online",
+                "app": "FOMO Copy Trading Bot",
+                "balance": round(portfolio["current_balance"], 2) if portfolio else 100.0,
+                "realized_pnl": round(portfolio["total_pnl_usd"], 2) if portfolio else 0.0,
+                "trades": portfolio["total_trades"] if portfolio else 0,
+                "wins": portfolio["winning_trades"] if portfolio else 0
+            })
+        except Exception as e:
+            return web.json_response({"status": "online", "error": str(e)})
+
+    server = web.Application()
+    server.router.add_get("/", handle_ping)
+    server.router.add_get("/health", handle_ping)
+    runner = web.AppRunner(server)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+    logger.info("Health check server online at http://0.0.0.0:%d", port)
+
+
 async def price_update_loop(trader_scorer: TraderScorer, market_data: MarketData):
     """Background: Every 5 minutes, update signal prices and recalculate trader scores."""
     logger.info("Price update loop started (every 5 minutes)")
@@ -215,6 +243,10 @@ async def main():
         asyncio.create_task(price_update_loop(trader_scorer, market_data), name="price_updater"),
         asyncio.create_task(position_check_loop(paper_trader, bot), name="position_checker"),
     ]
+
+    port = int(os.getenv("PORT", "0"))
+    if port > 0:
+        tasks.append(asyncio.create_task(start_health_server(port, db), name="health_server"))
 
     logger.info("Starting Telegram bot + Auto Trader...")
     logger.info("The bot will now AUTOMATICALLY find and copy elite traders!")
