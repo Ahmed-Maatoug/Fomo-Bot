@@ -32,7 +32,8 @@ class TokenChecker:
             
         # 2. Check GoPlus Security API
         try:
-            async with aiohttp.ClientSession() as session:
+            headers = {"Accept-Encoding": "gzip, deflate", "User-Agent": "Mozilla/5.0"}
+            async with aiohttp.ClientSession(headers=headers) as session:
                 if chain == "solana":
                     url = f"https://api.gopluslabs.io/api/v1/solana/token_security/{token_address}"
                 else:

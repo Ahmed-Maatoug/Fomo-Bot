@@ -97,7 +97,41 @@ class TelegramControlBot:
                     parse_mode=ParseMode.HTML
                 )
             except Exception as e:
-                logger.error("Failed to send notification: %s", e)
+                logger.error("Failed to send admin notification: %s", e)
+
+            # Broadcast to VIP Channel if configured
+            if action == "TRADE_OPENED" and settings.VIP_CHANNEL_ID:
+                token_addr = event.get("token_address", "")
+                chain = event.get("chain", "solana")
+                price = event.get("entry_price", 0)
+                sl_pct = event.get("sl_pct", 10.0)
+                tp_pct = event.get("tp_pct", 35.0)
+                chart_link = f"https://dexscreener.com/{chain}/{token_addr}" if token_addr else "https://dexscreener.com"
+
+                vip_msg = (
+                    "🚀 <b>NEW ELITE COPY SIGNAL</b>\n"
+                    "━━━━━━━━━━━━━━━━━━━━━\n"
+                    f"🪙 <b>Token:</b> <code>${token}</code>\n"
+                    f"🌐 <b>Chain:</b> {chain.upper()}\n"
+                    f"👤 <b>Elite Trader:</b> {trader}\n\n"
+                    f"💰 <b>Entry Price:</b> ${price:.8f}\n"
+                    f"🎯 <b>Target (TP):</b> +{tp_pct:.1f}%\n"
+                    f"🛑 <b>Stop Loss:</b> {sl_pct:.1f}%\n"
+                    f"⚖️ <b>Risk/Reward:</b> 1:3.5\n\n"
+                    f"📍 <b>Contract Address:</b>\n<code>{token_addr}</code>\n\n"
+                    f"📊 <a href=\"{chart_link}\">View Live Chart on DexScreener</a>\n"
+                    "━━━━━━━━━━━━━━━━━━━━━\n"
+                    "⚡ <i>Auto-executed by FOMO AI VIP Engine</i>"
+                )
+                try:
+                    await self.app.bot.send_message(
+                        chat_id=settings.VIP_CHANNEL_ID,
+                        text=vip_msg,
+                        parse_mode=ParseMode.HTML,
+                        disable_web_page_preview=False
+                    )
+                except Exception as e:
+                    logger.error("Failed to send VIP channel signal: %s", e)
 
         return notify_event
 
@@ -618,4 +652,42 @@ class TelegramControlBot:
                 parse_mode=ParseMode.HTML
             )
         except Exception as e:
-            logger.error("Failed to send close notification: %s", e)
+            logger.error("Failed to send admin close notification: %s", e)
+
+        # Broadcast to VIP Channel if configured
+        if settings.VIP_CHANNEL_ID:
+            token_sym = closed_trade.get('token_symbol', '???')
+            pnl_pct = closed_trade.get('pnl_pct', 0)
+            exit_p = closed_trade.get('exit_price', 0)
+            entry_p = closed_trade.get('entry_price', 0)
+            trader_name = closed_trade.get('trader_name', 'Elite Trader')
+
+            if status in ("CLOSED_TP", "CLOSED_TRAIL"):
+                vip_close_msg = (
+                    "🎯 <b>TAKE PROFIT HIT! 🚀</b>\n"
+                    "━━━━━━━━━━━━━━━━━━━━━\n"
+                    f"🪙 <b>Token:</b> <code>${token_sym}</code>\n"
+                    f"📈 <b>Gain:</b> <b>{pnl_sign}{pnl_pct:.1f}%</b> ({pnl_sign}${pnl:.2f})\n"
+                    f"🏁 <b>Exit Price:</b> ${exit_p:.8f}\n"
+                    f"💰 <b>Entry Price:</b> ${entry_p:.8f}\n"
+                    f"👤 <b>Elite Trader:</b> {trader_name}\n"
+                    "━━━━━━━━━━━━━━━━━━━━━\n"
+                    "💎 <i>VIP members locked in profit!</i>"
+                )
+            else:
+                vip_close_msg = (
+                    "🛡️ <b>TRADE CLOSED (Risk Management)</b>\n"
+                    "━━━━━━━━━━━━━━━━━━━━━\n"
+                    f"🪙 <b>Token:</b> <code>${token_sym}</code>\n"
+                    f"📉 <b>Result:</b> {pnl_sign}{pnl_pct:.1f}%\n"
+                    "🛡️ <i>Downside strictly contained by automated Stop Loss</i>"
+                )
+
+            try:
+                await self.app.bot.send_message(
+                    chat_id=settings.VIP_CHANNEL_ID,
+                    text=vip_close_msg,
+                    parse_mode=ParseMode.HTML
+                )
+            except Exception as e:
+                logger.error("Failed to send VIP close notification: %s", e)

@@ -6,6 +6,7 @@ load_dotenv()
 # Telegram Bot Token (from @BotFather)
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_ADMIN_CHAT_ID = int(os.getenv("TELEGRAM_ADMIN_CHAT_ID", "0"))
+VIP_CHANNEL_ID = os.getenv("VIP_CHANNEL_ID", "").strip()
 
 # Wallet & Execution Mode
 TRADING_MODE = os.getenv("TRADING_MODE", "PAPER").upper()
