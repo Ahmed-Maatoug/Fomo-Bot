@@ -41,10 +41,12 @@ MAX_5M_SPIKE_PCT = float(os.getenv("MAX_5M_SPIKE_PCT", "45.0"))
 TRADER_COOLDOWN_LOSSES = int(os.getenv("TRADER_COOLDOWN_LOSSES", "2"))
 TRADER_COOLDOWN_HOURS = float(os.getenv("TRADER_COOLDOWN_HOURS", "24.0"))
 
-# Optimizations: Tiered Take-Profit (Scale-Out)
+# Optimizations: 3-Tier Take-Profit (Scale-Out)
 TIERED_TP1_PCT = float(os.getenv("TIERED_TP1_PCT", "20.0"))
-TIERED_TP1_SELL_RATIO = float(os.getenv("TIERED_TP1_SELL_RATIO", "0.50"))
-TIERED_TP2_PCT = float(os.getenv("TIERED_TP2_PCT", "40.0"))
+TIERED_TP1_SELL_RATIO = float(os.getenv("TIERED_TP1_SELL_RATIO", "0.40"))  # Sell 40% at +20% & move SL to Breakeven
+TIERED_TP2_PCT = float(os.getenv("TIERED_TP2_PCT", "45.0"))
+TIERED_TP2_SELL_RATIO = float(os.getenv("TIERED_TP2_SELL_RATIO", "0.50"))  # Sell 50% of remaining (30% of total) at +45% & trail SL to +15%
+TIERED_TP3_PCT = float(os.getenv("TIERED_TP3_PCT", "80.0"))               # Full TP on runner at +80% (or trail higher)
 
 # Trader Trust Score Thresholds
 MIN_SIGNALS_FOR_SCORING = int(os.getenv("MIN_SIGNALS_FOR_SCORING", "5"))

@@ -752,16 +752,16 @@ class Database:
                 "size_multiplier": multiplier
             }
 
-    async def record_partial_scale_out(self, trade_id: int, partial_pnl_usd: float, new_size_usd: float, new_sl: float):
-        """Update a trade when 50% scale-out is executed."""
+    async def record_partial_scale_out(self, trade_id: int, partial_pnl_usd: float, new_size_usd: float, new_sl: float, scale_stage: int = 1):
+        """Update a trade when a tiered scale-out (TP1 or TP2) is executed."""
         async with self._connect() as conn:
             await self._setup_conn(conn)
             await conn.execute(
                 """UPDATE paper_trades
-                   SET position_size_usd = ?, stop_loss_price = ?, is_scaled_out = 1,
+                   SET position_size_usd = ?, stop_loss_price = ?, is_scaled_out = ?,
                        partial_pnl_usd = COALESCE(partial_pnl_usd, 0) + ?
                    WHERE id = ?""",
-                (new_size_usd, new_sl, partial_pnl_usd, trade_id)
+                (new_size_usd, new_sl, scale_stage, partial_pnl_usd, trade_id)
             )
             # Credit the partial profit to portfolio
             await conn.execute(

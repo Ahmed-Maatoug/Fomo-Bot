@@ -26,8 +26,8 @@ class PaperTrader:
         self.market_data = market_data
         # Track highest prices for trailing stops: {trade_id: highest_price}
         self._highest_prices = {}
-        # Track scaled-out trades (50% booked at +20%): {trade_id}
-        self._scaled_out_trades = set()
+        # Track scaled-out stages (TP1, TP2): {trade_id: stage_int}
+        self._trade_tp_stages = {}
         self.on_event_callback = None
 
     async def open_position(self, signal_id: int, trader_id: int, token_address: str,
@@ -155,31 +155,34 @@ class PaperTrader:
                     closed_positions.append(closed_info)
                     continue
 
-                # ── Tiered Take-Profit (Scale-Out: Bank 50% at +20% & Breakeven SL) ──
-                is_scaled = trade.get("is_scaled_out") or (trade_id in self._scaled_out_trades)
-                if not is_scaled and price_change_pct >= settings.TIERED_TP1_PCT:
+                # ── 3-Tier Take-Profit (Scale-Out Architecture) ───────
+                current_stage = self._trade_tp_stages.get(trade_id, trade.get("is_scaled_out", 0) or 0)
+
+                # Tier 1: Sell 40% at +20% & Move Stop Loss to Breakeven ($0.00 Risk!)
+                if current_stage < 1 and price_change_pct >= settings.TIERED_TP1_PCT:
                     partial_ratio = settings.TIERED_TP1_SELL_RATIO
                     sell_size = position_size * partial_ratio
                     partial_pnl_usd = sell_size * (price_change_pct / 100)
                     new_size = position_size - sell_size
                     new_sl = entry_price  # Move Stop Loss to Breakeven ($0 risk!)
 
-                    await self.db.record_partial_scale_out(trade_id, partial_pnl_usd, new_size, new_sl)
-                    self._scaled_out_trades.add(trade_id)
+                    await self.db.record_partial_scale_out(trade_id, partial_pnl_usd, new_size, new_sl, scale_stage=1)
+                    self._trade_tp_stages[trade_id] = 1
                     trade["position_size_usd"] = new_size
                     trade["stop_loss_price"] = new_sl
                     trade["is_scaled_out"] = 1
                     position_size = new_size
+                    current_stage = 1
 
                     logger.info(
-                        "TIERED TP1 (SCALE-OUT): %s surged +%.1f%%! Banked +$%.2f (50%% profit). Stop Loss moved to BREAKEVEN ($0 risk)!",
+                        "TIERED TP1 HIT: %s surged +%.1f%%! Sold 40%% for +$%.2f profit. Stop Loss moved to BREAKEVEN ($0 risk)!",
                         trade["token_symbol"], price_change_pct, partial_pnl_usd
                     )
 
                     if self.on_event_callback:
                         try:
                             await self.on_event_callback({
-                                "action": "TRADE_SCALE_OUT",
+                                "action": "TRADE_SCALE_OUT_TP1",
                                 "trade_id": trade_id,
                                 "token_symbol": trade["token_symbol"],
                                 "pnl_pct": price_change_pct,
@@ -188,15 +191,51 @@ class PaperTrader:
                                 "current_price": current_price
                             })
                         except Exception as e:
-                            logger.error("Scale out callback error: %s", e)
+                            logger.error("Scale out TP1 callback error: %s", e)
 
-                # ── Check Take Profit (TP2 / Runner) ───
-                if current_price >= trade["take_profit_price"]:
-                    pnl_pct = ((trade["take_profit_price"] - entry_price) / entry_price) * 100
+                # Tier 2: Sell 50% of remaining (30% of total) at +45% & Lock +15% Guaranteed Profit on Runner
+                if current_stage < 2 and price_change_pct >= settings.TIERED_TP2_PCT:
+                    partial_ratio = settings.TIERED_TP2_SELL_RATIO
+                    sell_size = position_size * partial_ratio
+                    partial_pnl_usd = sell_size * (price_change_pct / 100)
+                    new_size = position_size - sell_size
+                    new_sl = entry_price * 1.15  # Guaranteed +15% profit on the runner!
+
+                    await self.db.record_partial_scale_out(trade_id, partial_pnl_usd, new_size, new_sl, scale_stage=2)
+                    self._trade_tp_stages[trade_id] = 2
+                    trade["position_size_usd"] = new_size
+                    trade["stop_loss_price"] = new_sl
+                    trade["is_scaled_out"] = 2
+                    position_size = new_size
+                    current_stage = 2
+
+                    logger.info(
+                        "TIERED TP2 HIT: %s surged +%.1f%%! Sold 30%% for +$%.2f profit. Stop Loss locked at +15%% GUARANTEED PROFIT!",
+                        trade["token_symbol"], price_change_pct, partial_pnl_usd
+                    )
+
+                    if self.on_event_callback:
+                        try:
+                            await self.on_event_callback({
+                                "action": "TRADE_SCALE_OUT_TP2",
+                                "trade_id": trade_id,
+                                "token_symbol": trade["token_symbol"],
+                                "pnl_pct": price_change_pct,
+                                "pnl_usd": partial_pnl_usd,
+                                "entry_price": entry_price,
+                                "current_price": current_price
+                            })
+                        except Exception as e:
+                            logger.error("Scale out TP2 callback error: %s", e)
+
+                # Tier 3: Moonbag Runner at +80%+ or Trailing Stop
+                tp3_target = entry_price * (1 + settings.TIERED_TP3_PCT / 100)
+                if current_price >= tp3_target:
+                    pnl_pct = ((current_price - entry_price) / entry_price) * 100
                     pnl_usd = position_size * (pnl_pct / 100)
 
                     closed_info = await self._close_trade(
-                        trade, trade["take_profit_price"], pnl_usd, pnl_pct, "CLOSED_TP"
+                        trade, current_price, pnl_usd, pnl_pct, "CLOSED_TP3"
                     )
                     closed_positions.append(closed_info)
                     continue

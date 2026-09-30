@@ -117,7 +117,10 @@ async def start_health_server(port: int, db: Database, market_data: MarketData):
                     "is_winning": pnl_pct > 0,
                     "size_usd": t.get("position_size_usd"),
                     "stop_loss": t.get("stop_loss_price"),
-                    "take_profit": t.get("take_profit_price"),
+                    "tp1_target": entry * (1 + settings.TIERED_TP1_PCT / 100),
+                    "tp2_target": entry * (1 + settings.TIERED_TP2_PCT / 100),
+                    "tp3_target": max(t.get("take_profit_price", 0), entry * (1 + settings.TIERED_TP3_PCT / 100)),
+                    "stage": t.get("is_scaled_out", 0) or 0,
                     "trader": t.get("display_name") or t.get("username") or "Elite Trader"
                 })
 
