@@ -137,9 +137,11 @@ class Database:
                     address TEXT NOT NULL,
                     private_key TEXT,
                     allocated_capital REAL DEFAULT 50.0,
+                    trading_mode TEXT DEFAULT 'PAPER',
                     is_active BOOLEAN DEFAULT 1,
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                )"""
+                )""",
+                "ALTER TABLE managed_wallets ADD COLUMN trading_mode TEXT DEFAULT 'PAPER'"
             ]
             for mig in migrations:
                 try:
@@ -700,3 +702,25 @@ class Database:
             cursor = await conn.execute("DELETE FROM managed_wallets WHERE id = ?", (wallet_id,))
             await conn.commit()
             return cursor.rowcount > 0
+
+    async def set_wallet_mode(self, wallet_id: int, mode: str) -> bool:
+        """Switch a wallet between PAPER and LIVE trading mode."""
+        mode_val = mode.upper()
+        if mode_val not in ("PAPER", "LIVE"):
+            return False
+        async with self._connect() as conn:
+            await self._setup_conn(conn)
+            cursor = await conn.execute(
+                "UPDATE managed_wallets SET trading_mode = ? WHERE id = ?",
+                (mode_val, wallet_id)
+            )
+            await conn.commit()
+            return cursor.rowcount > 0
+
+    async def get_wallet_by_id(self, wallet_id: int) -> dict | None:
+        """Get a managed wallet by ID."""
+        async with self._connect() as conn:
+            await self._setup_conn(conn)
+            cursor = await conn.execute("SELECT * FROM managed_wallets WHERE id = ?", (wallet_id,))
+            row = await cursor.fetchone()
+            return dict(row) if row else None

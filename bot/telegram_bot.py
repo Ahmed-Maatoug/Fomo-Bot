@@ -751,15 +751,18 @@ class TelegramControlBot:
         msg = "<b>Connected Trading Wallets</b>\n━━━━━━━━━━━━━━━━━━━━━\n\n"
         for w in wallets:
             status = "🟢 ACTIVE" if w.get("is_active") else "🔴 PAUSED"
+            mode = (w.get("trading_mode") or "PAPER").upper()
+            mode_badge = "⚡ LIVE" if mode == "LIVE" else "📝 PAPER"
             addr = w["address"]
             short_addr = f"{addr[:6]}...{addr[-4:]}" if len(addr) > 12 else addr
             msg += (
                 f"👤 <b>{w['owner_name']}</b> ({w['chain'].upper()})\n"
-                f"Status: {status}\n"
+                f"Mode: <b>{mode_badge}</b> | Status: {status}\n"
                 f"Address: <code>{short_addr}</code>\n"
                 f"Allocated Capital: ${w['allocated_capital']:.2f}\n"
                 f"ID: #{w['id']}\n\n"
             )
+        msg += "💡 <i>Switch mode anytime:</i> <code>/setmode [id] [paper/live]</code>"
         await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
 
     async def _cmd_addwallet(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -767,8 +770,9 @@ class TelegramControlBot:
         args = context.args
         if len(args) < 3:
             await update.message.reply_text(
-                "Usage: <code>/addwallet [name] [chain] [address] [optional_capital]</code>\n\n"
-                "Example:\n<code>/addwallet Alex solana 7xKX... 50</code>",
+                "Usage: <code>/addwallet [name] [chain] [address] [optional_capital] [optional_mode]</code>\n\n"
+                "Example (Paper mode trial):\n<code>/addwallet Alex solana 7xKX... 50 paper</code>\n\n"
+                "Example (Live mode):\n<code>/addwallet Alex solana 7xKX... 100 live</code>",
                 parse_mode=ParseMode.HTML
             )
             return
@@ -781,18 +785,64 @@ class TelegramControlBot:
         except ValueError:
             capital = 50.0
 
+        mode = "PAPER"
+        if len(args) > 4 and args[4].upper() in ("LIVE", "PAPER"):
+            mode = args[4].upper()
+
         wallet_id = await self.db.add_managed_wallet(
             owner_name=name,
             chain=chain,
             address=address,
             allocated_capital=capital
         )
+        if mode == "LIVE":
+            await self.db.set_wallet_mode(wallet_id, "LIVE")
+
+        mode_badge = "⚡ LIVE (Real SOL)" if mode == "LIVE" else "📝 PAPER (Simulation)"
         await update.message.reply_text(
             f"✅ <b>Wallet #{wallet_id} Added Successfully!</b>\n\n"
             f"Owner: <b>{name}</b>\n"
             f"Chain: {chain.upper()}\n"
+            f"Mode: <b>{mode_badge}</b>\n"
             f"Address: <code>{address}</code>\n"
-            f"Allocated Capital: ${capital:.2f}\n"
-            f"Status: Ready for mirror execution",
+            f"Allocated Capital: ${capital:.2f}\n\n"
+            f"💡 <i>Switch between Paper/Live anytime with:</i>\n"
+            f"<code>/setmode {wallet_id} {'paper' if mode == 'LIVE' else 'live'}</code>",
             parse_mode=ParseMode.HTML
         )
+
+    async def _cmd_setmode(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Switch a managed wallet between PAPER and LIVE trading mode."""
+        args = context.args
+        if len(args) < 2:
+            await update.message.reply_text(
+                "Usage: <code>/setmode [wallet_id] [paper/live]</code>\n\n"
+                "Example:\n<code>/setmode 1 live</code>\n<code>/setmode 1 paper</code>",
+                parse_mode=ParseMode.HTML
+            )
+            return
+
+        try:
+            wallet_id = int(args[0])
+            new_mode = args[1].upper()
+            if new_mode not in ("PAPER", "LIVE"):
+                await update.message.reply_text("Invalid mode. Choose either <code>paper</code> or <code>live</code>.")
+                return
+
+            wallet = await self.db.get_wallet_by_id(wallet_id)
+            if not wallet:
+                await update.message.reply_text(f"Wallet #{wallet_id} not found. Use /wallets to check IDs.")
+                return
+
+            success = await self.db.set_wallet_mode(wallet_id, new_mode)
+            if success:
+                badge = "⚡ LIVE TRADING (Real Funds)" if new_mode == "LIVE" else "📝 PAPER TRADING (Simulated)"
+                await update.message.reply_text(
+                    f"✅ <b>Wallet #{wallet_id} ({wallet['owner_name']}) Updated!</b>\n\n"
+                    f"New Mode: <b>{badge}</b>",
+                    parse_mode=ParseMode.HTML
+                )
+            else:
+                await update.message.reply_text("Failed to update wallet mode.")
+        except Exception as e:
+            await update.message.reply_text(f"Error: {e}")

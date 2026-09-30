@@ -227,6 +227,7 @@ async def main():
         ("price", bot._cmd_price),
         ("wallets", bot._cmd_wallets),
         ("addwallet", bot._cmd_addwallet),
+        ("setmode", bot._cmd_setmode),
     ]
     for cmd_name, handler in commands:
         app.add_handler(CommandHandler(cmd_name, handler))
