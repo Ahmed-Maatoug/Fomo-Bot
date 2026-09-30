@@ -52,16 +52,29 @@ class TelegramControlBot:
             details = event.get("details", "")
 
             if action == "TRADE_OPENED":
-                emoji = "+"
+                is_live = bool(event.get("tx_hash") or settings.TRADING_MODE == "LIVE")
                 price = event.get("entry_price", 0)
                 size = event.get("position_size", 0)
                 score = event.get("trust_score", 0)
+                title = "⚡ <b>LIVE ON-CHAIN TRADE OPENED</b>" if is_live else "📈 <b>PAPER TRADE OPENED</b>"
+
+                solscan_line = ""
+                if event.get("tx_hash"):
+                    solscan_line = f"\n🔗 <b>Solscan:</b> <a href=\"https://solscan.io/tx/{event['tx_hash']}\">View on Solscan</a>\n"
+
                 msg = (
-                    f"{emoji} <b>TRADE OPENED</b>\n\n"
+                    f"{title}\n\n"
                     f"Token: <b>{token}</b>\n"
                     f"Trader: {trader} (Score: {score:.1f})\n"
                     f"Entry: ${price:.10f}\n"
                     f"Size: ${size:.2f}\n"
+                    f"{solscan_line}"
+                    f"{details}"
+                )
+            elif action == "LIVE_ERROR":
+                msg = (
+                    f"⚠️ <b>LIVE SWAP NOTICE</b>\n\n"
+                    f"Token: <b>{token}</b>\n"
                     f"{details}"
                 )
             elif action == "REJECTED":
@@ -962,10 +975,19 @@ class TelegramControlBot:
             mode_badge = "⚡ LIVE" if mode == "LIVE" else "📝 PAPER"
             addr = w["address"]
             short_addr = f"{addr[:6]}...{addr[-4:]}" if len(addr) > 12 else addr
+
+            bal_str = ""
+            if w["chain"].lower() == "solana" and hasattr(self, "solana_trader") and self.solana_trader:
+                try:
+                    sol_bal = await self.solana_trader.get_sol_balance(addr)
+                    bal_str = f"\nOn-Chain SOL: <b>{sol_bal:.4f} SOL (~${sol_bal * 117.0:.2f})</b>"
+                except Exception:
+                    pass
+
             msg += (
                 f"👤 <b>{w['owner_name']}</b> ({w['chain'].upper()})\n"
                 f"Mode: <b>{mode_badge}</b> | Status: {status}\n"
-                f"Address: <code>{short_addr}</code>\n"
+                f"Address: <code>{short_addr}</code>{bal_str}\n"
                 f"Allocated Capital: ${w['allocated_capital']:.2f}\n"
                 f"ID: #{w['id']}\n\n"
             )

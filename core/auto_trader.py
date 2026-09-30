@@ -527,16 +527,26 @@ class AutoTrader:
                 take_profit_price=tp_price
             )
 
+            if not trade_id or trade_id <= 0:
+                logger.warning("Trade not opened for %s (execution skipped or failed)", symbol)
+                return None
+
             self._traded_tokens.add(token_addr)
+
+            # Check if live trade to extract tx_hash
+            open_trades = await self.db.get_open_trades()
+            current_trade = next((t for t in open_trades if t["id"] == trade_id), None)
+            tx_hash = current_trade.get("tx_hash") if current_trade else None
 
             sl_pct = ((sl_price - entry_price) / entry_price) * 100
             tp_pct = ((tp_price - entry_price) / entry_price) * 100
 
             logger.info(
                 "COPY TRADE #%d: %s bought by @%s (PnL:$%.0f) | $%.10f | "
-                "Size:$%.2f | SL:%.1f%% | TP:+%.1f%%",
+                "Size:$%.2f | SL:%.1f%% | TP:+%.1f%%%s",
                 trade_id, symbol, buy["trader_handle"], pnl,
-                entry_price, position_size, sl_pct, tp_pct
+                entry_price, position_size, sl_pct, tp_pct,
+                f" | TX: {tx_hash}" if tx_hash else ""
             )
 
             return {
@@ -551,6 +561,7 @@ class AutoTrader:
                 "trader_name": f"FOMO: @{buy['trader_handle']}",
                 "is_convergence": is_convergence,
                 "convergence_traders": other_buyers if is_convergence else [],
+                "tx_hash": tx_hash,
                 "details": (
                     f"Copied @{buy['trader_handle']} from fomo.family\n"
                     f"PnL: ${pnl:.0f} | Followers: {followers}\n"

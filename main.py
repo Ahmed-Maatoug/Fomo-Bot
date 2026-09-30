@@ -33,6 +33,7 @@ from core.paper_trader import PaperTrader
 from core.copy_engine import CopyEngine
 from core.signal_listener import SignalListener
 from core.auto_trader import AutoTrader
+from core.solana_trader import SolanaLiveTrader
 from bot.telegram_bot import TelegramControlBot
 
 
@@ -234,7 +235,8 @@ async def main():
     signal_parser = SignalParser()
     trader_scorer = TraderScorer(db)
     risk_manager = RiskManager(db)
-    paper_trader = PaperTrader(db, market_data)
+    solana_trader = SolanaLiveTrader()
+    paper_trader = PaperTrader(db, market_data, solana_trader=solana_trader)
 
     copy_engine = CopyEngine(
         db=db, market_data=market_data, token_checker=token_checker,
@@ -256,16 +258,44 @@ async def main():
     bot.risk_manager = risk_manager
     bot.copy_engine = copy_engine
     bot.auto_trader = auto_trader  # Give bot access to auto-trader stats
+    bot.solana_trader = solana_trader
     event_callback = bot.set_event_callback()
 
     # Signal Listener (for channels where bot is admin)
     listener = SignalListener(copy_engine, on_event_callback=event_callback)
 
+    # Live Trading & Wallet Balance Check
+    live_active = settings.TRADING_MODE == "LIVE"
+    live_sol_balance = 0.0
+    if settings.SOLANA_WALLET_ADDRESS:
+        try:
+            live_sol_balance = await solana_trader.get_sol_balance(settings.SOLANA_WALLET_ADDRESS)
+            # Register in managed_wallets if not already present
+            existing_wallets = await db.get_managed_wallets()
+            matched = [w for w in existing_wallets if w["address"] == settings.SOLANA_WALLET_ADDRESS]
+            if not matched:
+                wid = await db.add_managed_wallet(
+                    owner_name="Live Account",
+                    chain="solana",
+                    address=settings.SOLANA_WALLET_ADDRESS,
+                    private_key=settings.SOLANA_PRIVATE_KEY,
+                    allocated_capital=round(live_sol_balance * 117.0, 2) if live_sol_balance > 0 else 100.0
+                )
+                if live_active:
+                    await db.set_wallet_mode(wid, "LIVE")
+            elif live_active and matched[0].get("trading_mode") != "LIVE":
+                await db.set_wallet_mode(matched[0]["id"], "LIVE")
+        except Exception as e:
+            logger.warning("Could not check live wallet balance: %s", e)
+
     portfolio = await db.get_portfolio()
     logger.info("-------------------------------------------")
     logger.info("  FOMO Copy Trading Bot - READY")
-    logger.info("  Mode: AUTONOMOUS PAPER TRADING")
-    logger.info("  Balance: $%.2f", portfolio["current_balance"] if portfolio else settings.PAPER_TRADING_BALANCE)
+    logger.info("  Execution Mode: %s", "⚡ LIVE TRADING (Real SOL Swaps)" if live_active else "📝 PAPER TRADING")
+    if live_active:
+        logger.info("  Live Wallet: %s", settings.SOLANA_WALLET_ADDRESS)
+        logger.info("  Live On-Chain Balance: %.4f SOL (~$%.2f USD)", live_sol_balance, live_sol_balance * 117.0)
+    logger.info("  Portfolio Balance: $%.2f", portfolio["current_balance"] if portfolio else settings.PAPER_TRADING_BALANCE)
     logger.info("  Max Risk/Trade: %s%%", settings.MAX_RISK_PER_TRADE_PCT)
     logger.info("  Max Positions: %d", settings.MAX_OPEN_POSITIONS)
     logger.info("  Trailing Stop: Activates at +%s%%", settings.TRAILING_STOP_ACTIVATION_PCT)
@@ -352,6 +382,7 @@ async def main():
         await auto_trader.close()
         await market_data.close()
         await token_checker.close()
+        await solana_trader.close()
         logger.info("FOMO Copy Trading Bot stopped.")
 
 

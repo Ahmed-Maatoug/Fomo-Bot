@@ -130,6 +130,10 @@ class Database:
                 "ALTER TABLE traders ADD COLUMN cooldown_until TIMESTAMP",
                 "ALTER TABLE paper_trades ADD COLUMN is_scaled_out BOOLEAN DEFAULT 0",
                 "ALTER TABLE paper_trades ADD COLUMN partial_pnl_usd REAL DEFAULT 0",
+                "ALTER TABLE paper_trades ADD COLUMN is_live BOOLEAN DEFAULT 0",
+                "ALTER TABLE paper_trades ADD COLUMN tx_hash TEXT",
+                "ALTER TABLE paper_trades ADD COLUMN exit_tx_hash TEXT",
+                "ALTER TABLE paper_trades ADD COLUMN tokens_held REAL DEFAULT 0",
                 """CREATE TABLE IF NOT EXISTS managed_wallets (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     owner_name TEXT NOT NULL,
@@ -380,21 +384,26 @@ class Database:
     async def add_paper_trade(self, signal_id: int, trader_id: int, token_address: str,
                                token_symbol: str, chain: str, entry_price: float,
                                position_size_usd: float, stop_loss_price: float,
-                               take_profit_price: float) -> int:
-        """Record a new paper trade. Returns trade ID."""
+                               take_profit_price: float, is_live: bool = False,
+                               tx_hash: str = None, tokens_held: float = 0.0) -> int:
+        """Record a new paper/live trade. Returns trade ID."""
         async with self._connect() as conn:
             await self._setup_conn(conn)
             cursor = await conn.execute(
                 """INSERT INTO paper_trades (signal_id, trader_id, token_address, token_symbol,
-                   chain, entry_price, position_size_usd, stop_loss_price, take_profit_price)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   chain, entry_price, position_size_usd, stop_loss_price, take_profit_price,
+                   is_live, tx_hash, tokens_held)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (signal_id, trader_id, token_address, token_symbol, chain,
-                 entry_price, position_size_usd, stop_loss_price, take_profit_price)
+                 entry_price, position_size_usd, stop_loss_price, take_profit_price,
+                 1 if is_live else 0, tx_hash, tokens_held)
             )
             await conn.commit()
-            logger.info("Opened paper trade #%d: %s %s at $%.8f (size: $%.2f, SL: $%.8f, TP: $%.8f)",
-                        cursor.lastrowid, token_symbol, chain, entry_price,
-                        position_size_usd, stop_loss_price, take_profit_price)
+            tag = "LIVE" if is_live else "PAPER"
+            logger.info("Opened %s trade #%d: %s %s at $%.8f (size: $%.2f, SL: $%.8f, TP: $%.8f%s)",
+                        tag, cursor.lastrowid, token_symbol, chain, entry_price,
+                        position_size_usd, stop_loss_price, take_profit_price,
+                        f", tx={tx_hash[:12]}..." if tx_hash else "")
             return cursor.lastrowid
 
     async def get_open_trades(self) -> list[dict]:
@@ -426,20 +435,21 @@ class Database:
             return [dict(row) for row in rows]
 
     async def close_paper_trade(self, trade_id: int, exit_price: float, pnl_usd: float,
-                                 pnl_pct: float, status: str) -> None:
-        """Close a paper trade with results."""
+                                 pnl_pct: float, status: str, exit_tx_hash: str = None) -> None:
+        """Close a paper/live trade with results."""
         async with self._connect() as conn:
             await self._setup_conn(conn)
             await conn.execute(
                 """UPDATE paper_trades
                    SET exit_price = ?, pnl_usd = ?, pnl_pct = ?, status = ?,
-                       closed_at = CURRENT_TIMESTAMP
+                       exit_tx_hash = ?, closed_at = CURRENT_TIMESTAMP
                    WHERE id = ?""",
-                (exit_price, pnl_usd, pnl_pct, status, trade_id)
+                (exit_price, pnl_usd, pnl_pct, status, exit_tx_hash, trade_id)
             )
             await conn.commit()
-            logger.info("Closed trade #%d: status=%s, PnL=$%.2f (%.2f%%)",
-                        trade_id, status, pnl_usd, pnl_pct)
+            logger.info("Closed trade #%d: status=%s, PnL=$%.2f (%.2f%%)%s",
+                        trade_id, status, pnl_usd, pnl_pct,
+                        f", exit_tx={exit_tx_hash[:12]}..." if exit_tx_hash else "")
 
     # ──────────────────────────────────────────────
     #  Portfolio

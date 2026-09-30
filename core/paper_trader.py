@@ -19,11 +19,12 @@ logger = logging.getLogger(__name__)
 
 
 class PaperTrader:
-    """Paper trading engine with professional-grade risk management."""
+    """Paper and Live trading engine with professional-grade risk management."""
 
-    def __init__(self, db: Database, market_data: MarketData):
+    def __init__(self, db: Database, market_data: MarketData, solana_trader=None):
         self.db = db
         self.market_data = market_data
+        self.solana_trader = solana_trader
         # Track highest prices for trailing stops: {trade_id: highest_price}
         self._highest_prices = {}
         # Track scaled-out stages (TP1, TP2): {trade_id: stage_int}
@@ -54,6 +55,60 @@ class PaperTrader:
             adjusted_sl, adjusted_tp
         )
 
+        # Check if LIVE trading is active
+        is_live = False
+        tx_hash = None
+        tokens_held = 0.0
+
+        if (settings.TRADING_MODE == "LIVE" and 
+            chain.lower() == "solana" and 
+            self.solana_trader and 
+            settings.SOLANA_PRIVATE_KEY):
+            try:
+                # Estimate SOL amount
+                sol_price = 117.0
+                try:
+                    sol_data = await self.market_data.get_token_price("So11111111111111111111111111111111111111112", "solana")
+                    if sol_data and sol_data.get("price_usd", 0) > 0:
+                        sol_price = sol_data["price_usd"]
+                except Exception:
+                    pass
+
+                sol_to_spend = round(position_size_usd / sol_price, 4)
+                # Bounds: minimum 0.02 SOL, maximum 0.20 SOL for safety
+                sol_to_spend = max(0.02, min(sol_to_spend, 0.20))
+
+                logger.info("Executing LIVE ON-CHAIN BUY: Spending %.4f SOL on %s via Jupiter...",
+                            sol_to_spend, token_symbol)
+
+                buy_res = await self.solana_trader.buy_token_with_sol(
+                    private_key_b58=settings.SOLANA_PRIVATE_KEY,
+                    token_mint=token_address,
+                    sol_amount=sol_to_spend,
+                    slippage_bps=300
+                )
+
+                if buy_res.get("success"):
+                    is_live = True
+                    tx_hash = buy_res.get("signature")
+                    tokens_held = float(buy_res.get("estimated_tokens", 0) or 0)
+                    logger.info("⚡ LIVE BUY SUCCESS! Signature: %s", tx_hash)
+                else:
+                    logger.error("Live buy failed on Jupiter: %s. Aborting trade.", buy_res.get("error"))
+                    if self.on_event_callback:
+                        try:
+                            await self.on_event_callback({
+                                "action": "LIVE_ERROR",
+                                "token_symbol": token_symbol,
+                                "details": f"Live swap failed: {buy_res.get('error')}. Funds preserved safely."
+                            })
+                        except Exception:
+                            pass
+                    return 0
+            except Exception as e:
+                logger.error("Live buy exception: %s", e, exc_info=True)
+                return 0
+
         trade_id = await self.db.add_paper_trade(
             signal_id=signal_id,
             trader_id=trader_id,
@@ -63,7 +118,10 @@ class PaperTrader:
             entry_price=slipped_entry,
             position_size_usd=position_size_usd,
             stop_loss_price=adjusted_sl,
-            take_profit_price=adjusted_tp
+            take_profit_price=adjusted_tp,
+            is_live=is_live,
+            tx_hash=tx_hash,
+            tokens_held=tokens_held
         )
 
         # Initialize highest price tracking for trailing stop
@@ -166,6 +224,20 @@ class PaperTrader:
                     new_size = position_size - sell_size
                     new_sl = entry_price  # Move Stop Loss to Breakeven ($0 risk!)
 
+                    # If live trade, execute partial sell (40%) on Jupiter
+                    if trade.get("is_live") and self.solana_trader and settings.SOLANA_PRIVATE_KEY:
+                        try:
+                            sell_res = await self.solana_trader.sell_token_for_sol(
+                                private_key_b58=settings.SOLANA_PRIVATE_KEY,
+                                token_mint=trade["token_address"],
+                                sell_ratio=partial_ratio,
+                                slippage_bps=300
+                            )
+                            if sell_res.get("success"):
+                                logger.info("⚡ LIVE TP1 CONFIRMED on Solscan: %s", sell_res.get("solscan_url"))
+                        except Exception as e:
+                            logger.error("Live TP1 sell error: %s", e)
+
                     await self.db.record_partial_scale_out(trade_id, partial_pnl_usd, new_size, new_sl, scale_stage=1)
                     self._trade_tp_stages[trade_id] = 1
                     trade["position_size_usd"] = new_size
@@ -200,6 +272,20 @@ class PaperTrader:
                     partial_pnl_usd = sell_size * (price_change_pct / 100)
                     new_size = position_size - sell_size
                     new_sl = entry_price * 1.15  # Guaranteed +15% profit on the runner!
+
+                    # If live trade, execute partial sell on Jupiter
+                    if trade.get("is_live") and self.solana_trader and settings.SOLANA_PRIVATE_KEY:
+                        try:
+                            sell_res = await self.solana_trader.sell_token_for_sol(
+                                private_key_b58=settings.SOLANA_PRIVATE_KEY,
+                                token_mint=trade["token_address"],
+                                sell_ratio=partial_ratio,
+                                slippage_bps=300
+                            )
+                            if sell_res.get("success"):
+                                logger.info("⚡ LIVE TP2 CONFIRMED on Solscan: %s", sell_res.get("solscan_url"))
+                        except Exception as e:
+                            logger.error("Live TP2 sell error: %s", e)
 
                     await self.db.record_partial_scale_out(trade_id, partial_pnl_usd, new_size, new_sl, scale_stage=2)
                     self._trade_tp_stages[trade_id] = 2
@@ -287,7 +373,23 @@ class PaperTrader:
         """Close a trade and update portfolio."""
         trade_id = trade["id"]
 
-        await self.db.close_paper_trade(trade_id, exit_price, pnl_usd, pnl_pct, status)
+        # If live trade, execute full sell on Jupiter DEX
+        exit_tx = None
+        if trade.get("is_live") and self.solana_trader and settings.SOLANA_PRIVATE_KEY:
+            try:
+                sell_res = await self.solana_trader.sell_token_for_sol(
+                    private_key_b58=settings.SOLANA_PRIVATE_KEY,
+                    token_mint=trade["token_address"],
+                    sell_ratio=1.0,
+                    slippage_bps=350
+                )
+                if sell_res.get("success"):
+                    exit_tx = sell_res.get("signature")
+                    logger.info("⚡ LIVE FULL EXIT CONFIRMED on Solscan: %s", sell_res.get("solscan_url"))
+            except Exception as e:
+                logger.error("Live exit sell error: %s", e)
+
+        await self.db.close_paper_trade(trade_id, exit_price, pnl_usd, pnl_pct, status, exit_tx_hash=exit_tx)
 
         # Clean up trailing stop tracking
         self._highest_prices.pop(trade_id, None)
