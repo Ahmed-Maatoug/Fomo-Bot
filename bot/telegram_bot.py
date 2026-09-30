@@ -199,6 +199,7 @@ class TelegramControlBot:
             "<b>Dashboard:</b>\n"
             "/status - Bot status & uptime\n"
             "/portfolio - Balance, PnL, win rate\n"
+            "/recap - 24h Daily Performance Recap\n"
             "/positions - Open positions with live PnL\n"
             "/trades - Recent trade history\n"
             "/pnl - Detailed profit/loss breakdown\n\n"
@@ -729,6 +730,134 @@ class TelegramControlBot:
                 )
             except Exception as e:
                 logger.error("Failed to send VIP close notification: %s", e)
+
+    # ──────────────────────────────────────────────
+    #  Daily Progress & Performance Recap
+    # ──────────────────────────────────────────────
+
+    def format_daily_recap(self, stats: dict, hours: float = 24.0) -> str:
+        """Format an aesthetic daily recap summary card for Telegram."""
+        total_trades = stats["total_trades"]
+        pnl_usd = stats["total_pnl_usd"]
+        pnl_sign = "+" if pnl_usd >= 0 else ""
+        balance = stats["current_balance"]
+        volume = stats["total_volume_usd"]
+        win_rate = stats["win_rate"]
+        wins = stats["winning_trades"]
+        losses = stats["losing_trades"]
+        open_pos = stats["open_positions"]
+
+        title_hours = f"Last {int(hours)} Hours" if hours != 24 else "Daily (Last 24 Hours)"
+
+        msg = (
+            "📊 <b>FOMO VIP DAILY PERFORMANCE RECAP</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"📅 <b>Period:</b> {title_hours}\n"
+            f"💰 <b>Portfolio Balance:</b> <b>${balance:,.2f}</b>\n"
+            f"📈 <b>24h Realized Profit:</b> <b>{pnl_sign}${pnl_usd:,.2f}</b>\n"
+            f"💵 <b>Capital Deployed:</b> ${volume:,.2f}\n\n"
+            f"🎯 <b>Win Rate:</b> <b>{win_rate:.1f}%</b> ({wins} Wins / {losses} Losses)\n"
+            f"🔢 <b>Total Completed Trades:</b> {total_trades}\n"
+            f"⏳ <b>Active Open Positions:</b> {open_pos}\n"
+        )
+
+        if stats.get("best_trade"):
+            best = stats["best_trade"]
+            best_sign = "+" if (best.get("pnl_pct") or 0) >= 0 else ""
+            msg += f"🚀 <b>Best Trade:</b> ${best.get('token_symbol', '???')} ({best_sign}{best.get('pnl_pct', 0):.1f}%)\n"
+
+        if stats.get("worst_trade"):
+            worst = stats["worst_trade"]
+            worst_sign = "+" if (worst.get("pnl_pct") or 0) >= 0 else ""
+            msg += f"🛡️ <b>Worst Trade:</b> ${worst.get('token_symbol', '???')} ({worst_sign}{worst.get('pnl_pct', 0):.1f}%)\n"
+
+        if stats.get("top_trader"):
+            top = stats["top_trader"]
+            top_pnl_sign = "+" if top.get("pnl", 0) >= 0 else ""
+            msg += f"🏆 <b>Top Elite Trader:</b> {top['name']} ({top['wins']}/{top['trades']} wins, {top_pnl_sign}${top['pnl']:.2f})\n"
+
+        msg += (
+            "━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+            "🤖 <i>Automated Copy-Trading Powered by FOMO AI VIP Engine</i>\n"
+            "💎 <i>Continuous 24/7 scanning for elite alpha</i>"
+        )
+        return msg
+
+    async def send_daily_recap(self, hours: float = 24.0, target_chat_id: int | None = None) -> str:
+        """
+        Generate and broadcast the daily performance recap.
+        If target_chat_id is given, sends only there. Otherwise broadcasts to Admin & VIP Channel.
+        """
+        if not self.app:
+            return "Telegram app not initialized"
+
+        stats = await self.db.get_daily_stats(hours=hours)
+        recap_msg = self.format_daily_recap(stats, hours=hours)
+
+        if target_chat_id:
+            try:
+                await self.app.bot.send_message(
+                    chat_id=target_chat_id,
+                    text=recap_msg,
+                    parse_mode=ParseMode.HTML
+                )
+            except Exception as e:
+                logger.error("Failed to send daily recap to %s: %s", target_chat_id, e)
+            return recap_msg
+
+        # Broadcast to Admin Chat
+        if settings.TELEGRAM_ADMIN_CHAT_ID:
+            try:
+                await self.app.bot.send_message(
+                    chat_id=settings.TELEGRAM_ADMIN_CHAT_ID,
+                    text=recap_msg,
+                    parse_mode=ParseMode.HTML
+                )
+            except Exception as e:
+                logger.error("Failed to send daily recap to admin: %s", e)
+
+        # Broadcast to VIP Channel
+        if settings.VIP_CHANNEL_ID:
+            try:
+                await self.app.bot.send_message(
+                    chat_id=settings.VIP_CHANNEL_ID,
+                    text=recap_msg,
+                    parse_mode=ParseMode.HTML
+                )
+            except Exception as e:
+                logger.error("Failed to send daily recap to VIP channel: %s", e)
+
+        return recap_msg
+
+    async def _cmd_recap(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """
+        Show daily performance report.
+        Usage:
+          /recap - View last 24h recap
+          /recap 12 - View last 12h recap
+          /recap channel - Force broadcast recap to the VIP Channel right now
+        """
+        args = context.args
+        hours = 24.0
+        broadcast_channel = False
+
+        if args:
+            arg0 = args[0].lower()
+            if arg0 in ("channel", "vip", "broadcast"):
+                broadcast_channel = True
+            else:
+                try:
+                    hours = float(arg0)
+                except ValueError:
+                    hours = 24.0
+
+        if broadcast_channel:
+            await self.send_daily_recap(hours=hours, target_chat_id=None)
+            await update.message.reply_text("✅ <b>Daily Recap broadcasted to VIP Channel and Admin!</b>", parse_mode=ParseMode.HTML)
+        else:
+            stats = await self.db.get_daily_stats(hours=hours)
+            recap_msg = self.format_daily_recap(stats, hours=hours)
+            await update.message.reply_text(recap_msg, parse_mode=ParseMode.HTML)
 
     # ──────────────────────────────────────────────
     #  Multi-Account / Managed Wallets Commands

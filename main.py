@@ -7,6 +7,7 @@ import asyncio
 import logging
 import os
 import sys
+from datetime import datetime, timezone, timedelta
 
 os.makedirs("data", exist_ok=True)
 
@@ -149,6 +150,33 @@ async def position_check_loop(paper_trader: PaperTrader, bot: TelegramControlBot
             await asyncio.sleep(30)
 
 
+async def daily_recap_loop(bot: TelegramControlBot):
+    """Background: Automatically post daily performance recap at 00:00 UTC every day."""
+    logger.info("Daily recap scheduler started (posts every day at 00:00 UTC)")
+    while True:
+        try:
+            now = datetime.now(timezone.utc)
+            tomorrow = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+            wait_seconds = (tomorrow - now).total_seconds()
+
+            logger.info("Next daily performance recap scheduled in %.1f hours (%d seconds)",
+                        wait_seconds / 3600, int(wait_seconds))
+
+            await asyncio.sleep(wait_seconds)
+
+            logger.info("Broadcasting automated Daily Performance Recap...")
+            await bot.send_daily_recap(hours=24.0)
+
+            # Prevent double trigger in the same minute
+            await asyncio.sleep(60)
+
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            logger.error("Daily recap loop error: %s", e)
+            await asyncio.sleep(300)
+
+
 async def main():
     print(BANNER)
     logger.info("Starting FOMO Copy Trading Bot...")
@@ -228,6 +256,8 @@ async def main():
         ("wallets", bot._cmd_wallets),
         ("addwallet", bot._cmd_addwallet),
         ("setmode", bot._cmd_setmode),
+        ("recap", bot._cmd_recap),
+        ("daily", bot._cmd_recap),
     ]
     for cmd_name, handler in commands:
         app.add_handler(CommandHandler(cmd_name, handler))
@@ -246,6 +276,7 @@ async def main():
         asyncio.create_task(auto_trader.start_realtime_feed(), name="fomo_ws_feed"),
         asyncio.create_task(price_update_loop(trader_scorer, market_data), name="price_updater"),
         asyncio.create_task(position_check_loop(paper_trader, bot), name="position_checker"),
+        asyncio.create_task(daily_recap_loop(bot), name="daily_recap"),
     ]
 
     port = int(os.getenv("PORT", "0"))

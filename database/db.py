@@ -543,6 +543,109 @@ class Database:
             row = await cursor.fetchone()
             return row["cnt"] or 0
 
+    async def get_daily_stats(self, hours: float = 24.0) -> dict:
+        """Get trading performance statistics for the last N hours."""
+        async with self._connect() as conn:
+            await self._setup_conn(conn)
+
+            time_filter = f"-{int(hours)} hours"
+            cursor = await conn.execute(
+                """SELECT pt.*, t.username, t.display_name
+                   FROM paper_trades pt
+                   LEFT JOIN traders t ON pt.trader_id = t.id
+                   WHERE pt.status != 'OPEN' AND pt.closed_at >= datetime('now', ?)
+                   ORDER BY pt.closed_at DESC""",
+                (time_filter,)
+            )
+            rows = await cursor.fetchall()
+            trades = [dict(r) for r in rows]
+
+            cursor = await conn.execute("SELECT COUNT(*) as open_cnt FROM paper_trades WHERE status = 'OPEN'")
+            open_row = await cursor.fetchone()
+            open_cnt = open_row["open_cnt"] if open_row else 0
+
+            cursor = await conn.execute("SELECT * FROM portfolio ORDER BY id DESC LIMIT 1")
+            port_row = await cursor.fetchone()
+            portfolio = dict(port_row) if port_row else {
+                "initial_balance": 100.0,
+                "current_balance": 100.0,
+                "total_pnl_usd": 0.0,
+                "total_pnl_pct": 0.0
+            }
+
+            if not trades:
+                return {
+                    "total_trades": 0,
+                    "winning_trades": 0,
+                    "losing_trades": 0,
+                    "win_rate": 0.0,
+                    "total_pnl_usd": 0.0,
+                    "total_volume_usd": 0.0,
+                    "best_trade": None,
+                    "worst_trade": None,
+                    "top_trader": None,
+                    "open_positions": open_cnt,
+                    "current_balance": portfolio.get("current_balance", 100.0),
+                    "initial_balance": portfolio.get("initial_balance", 100.0),
+                    "overall_pnl_usd": portfolio.get("total_pnl_usd", 0.0),
+                    "overall_pnl_pct": portfolio.get("total_pnl_pct", 0.0),
+                    "trades": []
+                }
+
+            winning = [t for t in trades if ((t.get("pnl_usd") or 0) + (t.get("partial_pnl_usd") or 0)) > 0]
+            losing = [t for t in trades if ((t.get("pnl_usd") or 0) + (t.get("partial_pnl_usd") or 0)) <= 0]
+            total_trades = len(trades)
+            win_rate = (len(winning) / total_trades * 100) if total_trades > 0 else 0.0
+
+            total_pnl_usd = sum(
+                (t.get("pnl_usd") or 0) + (t.get("partial_pnl_usd") or 0)
+                for t in trades
+            )
+            total_volume_usd = sum(t.get("position_size_usd") or 0 for t in trades)
+
+            best_trade = max(trades, key=lambda t: t.get("pnl_pct") or 0, default=None)
+            worst_trade = min(trades, key=lambda t: t.get("pnl_pct") or 0, default=None)
+
+            # Calculate trader rankings
+            trader_perf = {}
+            for t in trades:
+                trader_name = t.get("display_name") or t.get("username") or "Elite Trader"
+                if trader_name not in trader_perf:
+                    trader_perf[trader_name] = {"trades": 0, "wins": 0, "pnl": 0.0}
+                trader_perf[trader_name]["trades"] += 1
+                t_profit = (t.get("pnl_usd") or 0) + (t.get("partial_pnl_usd") or 0)
+                trader_perf[trader_name]["pnl"] += t_profit
+                if t_profit > 0:
+                    trader_perf[trader_name]["wins"] += 1
+
+            top_trader = None
+            if trader_perf:
+                sorted_t = sorted(
+                    trader_perf.items(),
+                    key=lambda item: (item[1]["pnl"], item[1]["wins"]),
+                    reverse=True
+                )
+                top_name, top_stats = sorted_t[0]
+                top_trader = {"name": top_name, **top_stats}
+
+            return {
+                "total_trades": total_trades,
+                "winning_trades": len(winning),
+                "losing_trades": len(losing),
+                "win_rate": win_rate,
+                "total_pnl_usd": total_pnl_usd,
+                "total_volume_usd": total_volume_usd,
+                "best_trade": best_trade,
+                "worst_trade": worst_trade,
+                "top_trader": top_trader,
+                "open_positions": open_cnt,
+                "current_balance": portfolio.get("current_balance", 100.0),
+                "initial_balance": portfolio.get("initial_balance", 100.0),
+                "overall_pnl_usd": portfolio.get("total_pnl_usd", 0.0),
+                "overall_pnl_pct": portfolio.get("total_pnl_pct", 0.0),
+                "trades": trades
+            }
+
     # ──────────────────────────────────────────────
     #  Optimizations: Trader Cooldown & Reputation
     # ──────────────────────────────────────────────
