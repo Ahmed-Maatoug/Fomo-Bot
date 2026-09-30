@@ -134,6 +134,7 @@ class Database:
                 "ALTER TABLE paper_trades ADD COLUMN tx_hash TEXT",
                 "ALTER TABLE paper_trades ADD COLUMN exit_tx_hash TEXT",
                 "ALTER TABLE paper_trades ADD COLUMN tokens_held REAL DEFAULT 0",
+                "ALTER TABLE paper_trades ADD COLUMN wallet_id INTEGER",
                 """CREATE TABLE IF NOT EXISTS managed_wallets (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     owner_name TEXT NOT NULL,
@@ -385,18 +386,19 @@ class Database:
                                token_symbol: str, chain: str, entry_price: float,
                                position_size_usd: float, stop_loss_price: float,
                                take_profit_price: float, is_live: bool = False,
-                               tx_hash: str = None, tokens_held: float = 0.0) -> int:
+                               tx_hash: str = None, tokens_held: float = 0.0,
+                               wallet_id: int = None) -> int:
         """Record a new paper/live trade. Returns trade ID."""
         async with self._connect() as conn:
             await self._setup_conn(conn)
             cursor = await conn.execute(
                 """INSERT INTO paper_trades (signal_id, trader_id, token_address, token_symbol,
                    chain, entry_price, position_size_usd, stop_loss_price, take_profit_price,
-                   is_live, tx_hash, tokens_held)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   is_live, tx_hash, tokens_held, wallet_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (signal_id, trader_id, token_address, token_symbol, chain,
                  entry_price, position_size_usd, stop_loss_price, take_profit_price,
-                 1 if is_live else 0, tx_hash, tokens_held)
+                 1 if is_live else 0, tx_hash, tokens_held, wallet_id)
             )
             await conn.commit()
             tag = "LIVE" if is_live else "PAPER"
@@ -837,3 +839,99 @@ class Database:
             cursor = await conn.execute("SELECT * FROM managed_wallets WHERE id = ?", (wallet_id,))
             row = await cursor.fetchone()
             return dict(row) if row else None
+
+    async def get_wallet_by_name(self, query: str) -> dict | None:
+        """Find a managed wallet by ID or case-insensitive owner name."""
+        query_clean = str(query).strip()
+        if not query_clean:
+            return None
+
+        async with self._connect() as conn:
+            await self._setup_conn(conn)
+            # Try by numeric ID
+            if query_clean.isdigit():
+                cursor = await conn.execute("SELECT * FROM managed_wallets WHERE id = ?", (int(query_clean),))
+                row = await cursor.fetchone()
+                if row:
+                    return dict(row)
+
+            # Exact match by owner name (case-insensitive)
+            cursor = await conn.execute(
+                "SELECT * FROM managed_wallets WHERE LOWER(owner_name) = LOWER(?)",
+                (query_clean,)
+            )
+            row = await cursor.fetchone()
+            if row:
+                return dict(row)
+
+            # Substring match by owner name
+            cursor = await conn.execute(
+                "SELECT * FROM managed_wallets WHERE LOWER(owner_name) LIKE LOWER(?) LIMIT 1",
+                (f"%{query_clean}%",)
+            )
+            row = await cursor.fetchone()
+            return dict(row) if row else None
+
+    async def get_wallet_trades(self, wallet_id: int, limit: int = 50) -> list[dict]:
+        """Get recent trades for a specific managed wallet."""
+        async with self._connect() as conn:
+            await self._setup_conn(conn)
+            cursor = await conn.execute(
+                """SELECT pt.*, t.username, t.display_name, t.trust_score as trader_trust_score
+                   FROM paper_trades pt
+                   LEFT JOIN traders t ON pt.trader_id = t.id
+                   WHERE pt.wallet_id = ?
+                   ORDER BY pt.opened_at DESC LIMIT ?""",
+                (wallet_id, limit)
+            )
+            rows = await cursor.fetchall()
+            return [dict(r) for r in rows]
+
+    async def get_wallet_open_positions(self, wallet_id: int) -> list[dict]:
+        """Get active open positions for a specific managed wallet."""
+        async with self._connect() as conn:
+            await self._setup_conn(conn)
+            cursor = await conn.execute(
+                """SELECT pt.*, t.username, t.display_name, t.trust_score as trader_trust_score
+                   FROM paper_trades pt
+                   LEFT JOIN traders t ON pt.trader_id = t.id
+                   WHERE pt.wallet_id = ? AND pt.status = 'OPEN'
+                   ORDER BY pt.opened_at DESC""",
+                (wallet_id,)
+            )
+            rows = await cursor.fetchall()
+            return [dict(r) for r in rows]
+
+    async def get_wallet_stats(self, wallet_id: int) -> dict:
+        """Calculate performance statistics for a specific managed wallet."""
+        async with self._connect() as conn:
+            await self._setup_conn(conn)
+            cursor = await conn.execute(
+                "SELECT * FROM paper_trades WHERE wallet_id = ? ORDER BY closed_at DESC",
+                (wallet_id,)
+            )
+            trades = [dict(r) for r in await cursor.fetchall()]
+
+            closed = [t for t in trades if t["status"] != "OPEN"]
+            open_pos = [t for t in trades if t["status"] == "OPEN"]
+            wins = sum(1 for t in closed if (t.get("pnl_usd") or 0) > 0)
+            losses = sum(1 for t in closed if (t.get("pnl_usd") or 0) < 0)
+            total_closed = len(closed)
+            win_rate = (wins / total_closed * 100) if total_closed > 0 else 0.0
+            realized_pnl = sum((t.get("pnl_usd") or 0) + (t.get("partial_pnl_usd") or 0) for t in closed)
+
+            best_trade = max(closed, key=lambda t: t.get("pnl_pct", 0), default=None)
+            worst_trade = min(closed, key=lambda t: t.get("pnl_pct", 0), default=None)
+
+            return {
+                "total_trades": total_closed,
+                "winning_trades": wins,
+                "losing_trades": losses,
+                "win_rate": win_rate,
+                "realized_pnl_usd": realized_pnl,
+                "open_positions": len(open_pos),
+                "open_trades": open_pos,
+                "closed_trades": closed,
+                "best_trade": best_trade,
+                "worst_trade": worst_trade,
+            }

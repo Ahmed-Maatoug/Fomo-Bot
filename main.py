@@ -275,7 +275,7 @@ async def main():
             matched = [w for w in existing_wallets if w["address"] == settings.SOLANA_WALLET_ADDRESS]
             if not matched:
                 wid = await db.add_managed_wallet(
-                    owner_name="Live Account",
+                    owner_name="Kevin",
                     chain="solana",
                     address=settings.SOLANA_WALLET_ADDRESS,
                     private_key=settings.SOLANA_PRIVATE_KEY,
@@ -283,8 +283,13 @@ async def main():
                 )
                 if live_active:
                     await db.set_wallet_mode(wid, "LIVE")
-            elif live_active and matched[0].get("trading_mode") != "LIVE":
-                await db.set_wallet_mode(matched[0]["id"], "LIVE")
+            else:
+                if matched[0].get("owner_name") in ("Live Account", "Friend Live Account"):
+                    async with db._connect() as conn:
+                        await conn.execute("UPDATE managed_wallets SET owner_name = 'Kevin' WHERE id = ?", (matched[0]["id"],))
+                        await conn.commit()
+                if live_active and matched[0].get("trading_mode") != "LIVE":
+                    await db.set_wallet_mode(matched[0]["id"], "LIVE")
         except Exception as e:
             logger.warning("Could not check live wallet balance: %s", e)
 

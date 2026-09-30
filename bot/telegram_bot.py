@@ -317,15 +317,99 @@ class TelegramControlBot:
             await update.message.reply_text(f"Error: {e}")
 
     async def _cmd_portfolio(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Show portfolio summary."""
+        """Show portfolio summary or individual account portfolio."""
         try:
-            summary = await self.paper_trader.get_portfolio_summary_async()
+            # Check if user requested an individual account (e.g. /portfolio kevin)
+            if context.args:
+                query = " ".join(context.args).strip()
+                wallet = await self.db.get_wallet_by_name(query)
+                if not wallet:
+                    wallets = await self.db.get_managed_wallets()
+                    avail = ", ".join(w["owner_name"] for w in wallets) if wallets else "None"
+                    await update.message.reply_text(
+                        f"❌ Account <b>{query}</b> not found.\n\n"
+                        f"Connected accounts: <b>{avail}</b>\n"
+                        f"Use <code>/wallets</code> to view all accounts.",
+                        parse_mode=ParseMode.HTML
+                    )
+                    return
 
+                # Calculate live wallet metrics
+                stats = await self.db.get_wallet_stats(wallet["id"])
+                mode = (wallet.get("trading_mode") or "PAPER").upper()
+                mode_badge = "⚡ LIVE TRADING (Real Funds)" if mode == "LIVE" else "📝 PAPER TRADING (Simulated)"
+
+                # Fetch on-chain SOL balance if Solana wallet
+                on_chain_str = ""
+                if wallet["chain"].lower() == "solana" and hasattr(self, "solana_trader") and self.solana_trader:
+                    try:
+                        sol_bal = await self.solana_trader.get_sol_balance(wallet["address"])
+                        sol_usd = sol_bal * 117.0
+                        on_chain_str = f"💰 <b>On-Chain Balance:</b> <b>{sol_bal:.4f} SOL</b> (~${sol_usd:,.2f} USD)\n"
+                    except Exception:
+                        pass
+
+                pnl = stats["realized_pnl_usd"]
+                pnl_sign = "+" if pnl >= 0 else ""
+                allocated = wallet.get("allocated_capital", 100.0)
+                pnl_pct = (pnl / allocated * 100) if allocated > 0 else 0.0
+
+                short_addr = f"{wallet['address'][:6]}...{wallet['address'][-4:]}" if len(wallet['address']) > 12 else wallet['address']
+                solscan_url = f"https://solscan.io/account/{wallet['address']}" if wallet['chain'].lower() == "solana" else ""
+
+                msg = (
+                    f"💼 <b>ACCOUNT PORTFOLIO: {wallet['owner_name'].upper()}</b>\n"
+                    "━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                    f"👤 <b>Account Owner:</b> <b>{wallet['owner_name']}</b>\n"
+                    f"⚙️ <b>Execution:</b> <b>{mode_badge}</b>\n"
+                    f"🔑 <b>Address:</b> <code>{short_addr}</code> "
+                    + (f"(<a href=\"{solscan_url}\">Solscan</a>)\n" if solscan_url else "\n")
+                    + f"{on_chain_str}"
+                    f"💵 <b>Initial Capital:</b> ${allocated:,.2f}\n"
+                    f"📈 <b>Realized Profit:</b> <b>{pnl_sign}${pnl:,.2f}</b> ({pnl_sign}{pnl_pct:.2f}%)\n\n"
+                    "🎯 <b>Trading Performance:</b>\n"
+                    f"• Completed Trades: <b>{stats['total_trades']}</b>\n"
+                    f"• Win Rate: <b>{stats['win_rate']:.1f}%</b> ({stats['winning_trades']} Wins / {stats['losing_trades']} Losses)\n"
+                    f"• Active Positions: <b>{stats['open_positions']} open</b>\n"
+                )
+
+                if stats.get("best_trade"):
+                    bt = stats["best_trade"]
+                    msg += f"• Best Trade: <b>+{bt.get('pnl_pct', 0):.1f}%</b> (${bt.get('token_symbol')})\n"
+
+                msg += "━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+
+                # If there are open positions for this specific wallet
+                if stats["open_trades"]:
+                    msg += f"⏳ <b>Active Positions for {wallet['owner_name']}:</b>\n"
+                    for t in stats["open_trades"]:
+                        sym = t.get("token_symbol", "???")
+                        entry = t.get("entry_price", 0)
+                        size = t.get("position_size_usd", 0)
+                        tx = t.get("tx_hash")
+                        tx_link = f" (<a href=\"https://solscan.io/tx/{tx}\">Tx</a>)" if tx else ""
+                        msg += f"• <b>${sym}</b> | Size: ${size:.2f} | Entry: ${entry:.8f}{tx_link}\n"
+                else:
+                    msg += f"⏳ <i>No active positions right now for {wallet['owner_name']}. Ready for next signal!</i>\n"
+
+                msg += (
+                    f"\n💡 <i>View active PnL:</i> <code>/positions {wallet['owner_name'].lower()}</code>\n"
+                    f"💡 <i>Switch mode:</i> <code>/setmode {wallet['id']} [paper/live]</code>"
+                )
+
+                await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
+                return
+
+            # Default: Global overview
+            summary = await self.paper_trader.get_portfolio_summary_async()
             pnl_sign = "+" if summary["total_pnl_usd"] >= 0 else ""
 
+            # Check connected wallets
+            wallets = await self.db.get_managed_wallets()
+
             msg = (
-                "<b>Portfolio Summary</b>\n"
-                "========================\n\n"
+                "<b>Master Portfolio Summary</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
                 f"Balance: <b>${summary['current_balance']:,.2f}</b>\n"
                 f"Initial: ${summary['initial_balance']:,.2f}\n\n"
                 f"PnL: <b>{pnl_sign}${summary['total_pnl_usd']:,.2f}</b> "
@@ -335,10 +419,23 @@ class TelegramControlBot:
                 f"Win Rate: {summary['win_rate']:.1f}%\n\n"
                 f"Open Positions: {summary['open_positions']}\n"
                 f"Allocated: ${summary['allocated_capital']:,.2f}\n"
-                f"Available: ${summary['current_balance']:,.2f}"
+                f"Available: ${summary['current_balance']:,.2f}\n"
             )
+
+            if wallets:
+                msg += "\n━━━━━━━━━━━━━━━━━━━━━━━━━\n👤 <b>Connected Accounts:</b>\n"
+                for w in wallets:
+                    mode_icon = "⚡ LIVE" if (w.get("trading_mode") or "").upper() == "LIVE" else "📝 PAPER"
+                    w_stats = await self.db.get_wallet_stats(w["id"])
+                    w_pnl = w_stats["realized_pnl_usd"]
+                    w_pnl_sign = "+" if w_pnl >= 0 else ""
+                    msg += f"• <b>{w['owner_name']}</b> ({mode_icon}): PnL: {w_pnl_sign}${w_pnl:.2f}\n"
+
+                msg += "\n💡 <i>Track an individual account:</i>\n<code>/portfolio [name]</code> (e.g. <code>/portfolio kevin</code>)"
+
             await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
         except Exception as e:
+            logger.error("Portfolio command error: %s", e, exc_info=True)
             await update.message.reply_text(f"Error: {e}")
 
     async def _cmd_traders(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -381,24 +478,41 @@ class TelegramControlBot:
     async def _cmd_trades(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Show recent trades."""
         try:
-            trades = await self.db.get_all_trades(limit=10)
+            wallet_filter = None
+            if context.args:
+                query = " ".join(context.args).strip()
+                wallet_filter = await self.db.get_wallet_by_name(query)
+                if not wallet_filter:
+                    wallets = await self.db.get_managed_wallets()
+                    avail = ", ".join(w["owner_name"] for w in wallets) if wallets else "None"
+                    await update.message.reply_text(
+                        f"❌ Account <b>{query}</b> not found.\nAvailable accounts: <b>{avail}</b>",
+                        parse_mode=ParseMode.HTML
+                    )
+                    return
+
+            if wallet_filter:
+                trades = await self.db.get_wallet_trades(wallet_filter["id"], limit=10)
+                msg = f"<b>Recent Trades for {wallet_filter['owner_name'].upper()}</b>\n━━━━━━━━━━━━━━━━━━━━━\n\n"
+            else:
+                trades = await self.db.get_all_trades(limit=10)
+                msg = "<b>Recent Trades</b>\n━━━━━━━━━━━━━━━━━━━━━\n\n"
 
             if not trades:
-                await update.message.reply_text("No trades yet. Use /test [token] to make a test trade!")
+                name_clause = f" for {wallet_filter['owner_name']}" if wallet_filter else ""
+                await update.message.reply_text(f"No trades recorded{name_clause} yet.")
                 return
-
-            msg = "<b>Recent Trades</b>\n========================\n\n"
 
             for trade in trades:
                 status = trade["status"]
                 if status == "OPEN":
-                    tag = "[OPEN]"
+                    tag = "⏳ [OPEN]"
                 elif status == "CLOSED_TP":
-                    tag = "[+TP]"
+                    tag = "🎯 [+TP]"
                 elif status == "CLOSED_SL":
-                    tag = "[-SL]"
+                    tag = "🛑 [-SL]"
                 else:
-                    tag = "[CLOSED]"
+                    tag = "🏁 [CLOSED]"
 
                 pnl_str = ""
                 if status != "OPEN":
@@ -406,11 +520,18 @@ class TelegramControlBot:
                     pnl_str = f" | PnL: {pnl_sign}${trade['pnl_usd']:.2f} ({pnl_sign}{trade['pnl_pct']:.1f}%)"
 
                 trader_name = trade.get("display_name", "Unknown")
+                tx_info = ""
+                if trade.get("tx_hash"):
+                    tx_info = f"\n   🔗 <a href=\"https://solscan.io/tx/{trade['tx_hash']}\">Solscan Tx</a>"
+
                 msg += (
                     f"{tag} <b>{trade['token_symbol']}</b> ({status})\n"
                     f"   Entry: ${trade['entry_price']:.10f} | Size: ${trade['position_size_usd']:.2f}{pnl_str}\n"
-                    f"   Trader: {trader_name}\n\n"
+                    f"   Trader: {trader_name}{tx_info}\n\n"
                 )
+
+            if not wallet_filter:
+                msg += "💡 <i>Filter by account:</i> <code>/trades [name]</code> (e.g. <code>/trades kevin</code>)"
 
             await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
         except Exception as e:
@@ -445,13 +566,32 @@ class TelegramControlBot:
     async def _cmd_positions(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Show current open positions with live price and real-time PnL."""
         try:
-            positions = await self.paper_trader.get_open_positions_async()
+            wallet_filter = None
+            if context.args:
+                query = " ".join(context.args).strip()
+                wallet_filter = await self.db.get_wallet_by_name(query)
+                if not wallet_filter:
+                    wallets = await self.db.get_managed_wallets()
+                    avail = ", ".join(w["owner_name"] for w in wallets) if wallets else "None"
+                    await update.message.reply_text(
+                        f"❌ Account <b>{query}</b> not found.\nAvailable accounts: <b>{avail}</b>",
+                        parse_mode=ParseMode.HTML
+                    )
+                    return
+
+            if wallet_filter:
+                positions = await self.db.get_wallet_open_positions(wallet_filter["id"])
+                header = f"<b>Open Positions for {wallet_filter['owner_name'].upper()}</b>\n━━━━━━━━━━━━━━━━━━━━━\n\n"
+            else:
+                positions = await self.paper_trader.get_open_positions_async()
+                header = "<b>Open Positions & Live PnL</b>\n━━━━━━━━━━━━━━━━━━━━━\n\n"
 
             if not positions:
-                await update.message.reply_text("No open positions. Use /test [token] to open a test trade!")
+                name_clause = f" for {wallet_filter['owner_name']}" if wallet_filter else ""
+                await update.message.reply_text(f"No open positions{name_clause}. Standing by for elite signals!")
                 return
 
-            msg = "<b>Open Positions & Live PnL</b>\n━━━━━━━━━━━━━━━━━━━━━\n\n"
+            msg = header
 
             for pos in positions:
                 trader_name = pos.get("display_name", "Unknown")
@@ -487,6 +627,10 @@ class TelegramControlBot:
                 else:
                     stage_badge = "⏳ <b>Stage:</b> Hunting TP1 (+20%)"
 
+                tx_link = ""
+                if pos.get("tx_hash"):
+                    tx_link = f"\n   🔗 <b>Solscan:</b> <a href=\"https://solscan.io/tx/{pos['tx_hash']}\">View On-Chain Tx</a>"
+
                 msg += (
                     f"🪙 <b>{pos['token_symbol']}</b> ({pos['chain'].upper()}) — {status_emoji}\n"
                     f"   <b>Live PnL:</b> <b>{pnl_sign}{pnl_pct:.2f}% ({pnl_sign}${pnl_usd:.2f})</b>\n"
@@ -497,8 +641,11 @@ class TelegramControlBot:
                     f"   🎯 <b>TP2 (+{settings.TIERED_TP2_PCT:.0f}%):</b> ${tp2_p:.8f} (Bank 30% & Lock +15%)\n"
                     f"   🚀 <b>TP3 (+{settings.TIERED_TP3_PCT:.0f}%):</b> ${tp3_p:.8f} (Moonbag Runner)\n"
                     f"   {stage_badge}\n"
-                    f"   👤 <b>Trader:</b> {trader_name}\n\n"
+                    f"   👤 <b>Trader:</b> {trader_name}{tx_link}\n\n"
                 )
+
+            if not wallet_filter:
+                msg += "💡 <i>Filter by account:</i> <code>/positions [name]</code> (e.g. <code>/positions kevin</code>)"
 
             await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
         except Exception as e:

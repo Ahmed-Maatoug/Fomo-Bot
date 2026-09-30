@@ -109,6 +109,16 @@ class PaperTrader:
                 logger.error("Live buy exception: %s", e, exc_info=True)
                 return 0
 
+        wallet_id = None
+        if is_live:
+            try:
+                wallets = await self.db.get_managed_wallets()
+                matched = [w for w in wallets if w.get("address") == settings.SOLANA_WALLET_ADDRESS]
+                if matched:
+                    wallet_id = matched[0]["id"]
+            except Exception:
+                pass
+
         trade_id = await self.db.add_paper_trade(
             signal_id=signal_id,
             trader_id=trader_id,
@@ -121,7 +131,8 @@ class PaperTrader:
             take_profit_price=adjusted_tp,
             is_live=is_live,
             tx_hash=tx_hash,
-            tokens_held=tokens_held
+            tokens_held=tokens_held,
+            wallet_id=wallet_id
         )
 
         # Initialize highest price tracking for trailing stop
