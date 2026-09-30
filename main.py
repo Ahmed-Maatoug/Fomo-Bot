@@ -165,11 +165,11 @@ async def price_update_loop(trader_scorer: TraderScorer, market_data: MarketData
 
 
 async def position_check_loop(paper_trader: PaperTrader, bot: TelegramControlBot):
-    """Background: Every 60 seconds, check SL/TP/trailing stops on open positions."""
-    logger.info("Position checker started (every 60 seconds)")
+    """Background: Fast-pulse checker every 15 seconds for SL/TP/trailing stops."""
+    logger.info("Fast-pulse position checker started (every 15 seconds)")
     while True:
         try:
-            await asyncio.sleep(60)
+            await asyncio.sleep(15)
             closed = await paper_trader.check_and_close_positions()
             for trade in closed:
                 pnl_sign = "+" if trade["pnl_usd"] >= 0 else ""

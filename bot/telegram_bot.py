@@ -131,7 +131,18 @@ class TelegramControlBot:
                 sl_pct = event.get("sl_pct", 10.0)
                 chart_link = f"https://dexscreener.com/{chain}/{token_addr}" if token_addr else "https://dexscreener.com"
 
+                convergence_badge = ""
+                if event.get("is_convergence"):
+                    others = ", @".join(event.get("convergence_traders", []))
+                    convergence_badge = (
+                        "🚨 <b>WHALE CONVERGENCE DETECTED!</b> 🚨\n"
+                        f"👥 <i>Multiple elite traders in: {trader} & @{others}!</i>\n"
+                        "⚡ <i>Win Probability: VERY HIGH | Position Sized Up!</i>\n"
+                        "━━━━━━━━━━━━━━━━━━━━━\n"
+                    )
+
                 vip_msg = (
+                    f"{convergence_badge}"
                     "🚀 <b>NEW ELITE COPY SIGNAL</b>\n"
                     "━━━━━━━━━━━━━━━━━━━━━\n"
                     f"🪙 <b>Token:</b> <code>${token}</code>\n"

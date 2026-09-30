@@ -58,6 +58,7 @@ class AutoTrader:
         self._ws_connected = False
         self._last_leaderboard_refresh = None
         self._notify_fn = None       # Set by main.py for Telegram notifications
+        self._token_recent_buyers = {}  # {token_address: [{"handle": str, "timestamp": float}]}
 
     def _headers(self):
         return {"Authorization": f"Bearer {FOMO_API_KEY}", "Accept": "application/json"}
@@ -459,6 +460,23 @@ class AutoTrader:
             elif reputation.get("win_rate", 50) < 40.0 and reputation.get("trades", 0) >= 2:
                 trust_score = max(50, trust_score - 12)
 
+            # 5. Whale Convergence Booster (Multi-Whale Confirmation)
+            now_ts = datetime.now(timezone.utc).timestamp()
+            recent_buyers = self._token_recent_buyers.setdefault(token_addr, [])
+            # Keep buyers within last 30 minutes (1800s)
+            recent_buyers = [b for b in recent_buyers if now_ts - b.get("timestamp", 0) <= 1800]
+            self._token_recent_buyers[token_addr] = recent_buyers
+
+            other_buyers = list({b["handle"] for b in recent_buyers if b.get("handle") != handle})
+            is_convergence = len(other_buyers) > 0
+            if is_convergence:
+                trust_score = min(96, trust_score + 10)
+                size_multiplier = min(1.65, size_multiplier * 1.35)
+                logger.info("🚨 WHALE CONVERGENCE: @%s joined @%s in buying %s! Size boosted by 1.35x!",
+                            handle, ", @".join(other_buyers), symbol)
+
+            recent_buyers.append({"handle": handle, "timestamp": now_ts})
+
             # Position sizing & risk management
             current_balance = portfolio["current_balance"]
             position_size = self.risk_manager.calculate_position_size(trust_score, current_balance)
@@ -526,10 +544,13 @@ class AutoTrader:
                 "trade_id": trade_id,
                 "token_symbol": symbol,
                 "token_address": token_addr,
+                "chain": chain,
                 "entry_price": entry_price,
                 "position_size": position_size,
                 "trust_score": trust_score,
                 "trader_name": f"FOMO: @{buy['trader_handle']}",
+                "is_convergence": is_convergence,
+                "convergence_traders": other_buyers if is_convergence else [],
                 "details": (
                     f"Copied @{buy['trader_handle']} from fomo.family\n"
                     f"PnL: ${pnl:.0f} | Followers: {followers}\n"
