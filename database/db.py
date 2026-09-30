@@ -718,6 +718,28 @@ class Database:
 
             return False, None
 
+    async def is_token_on_cooldown(self, token_address: str, cooldown_hours: float = 24.0) -> tuple[bool, str | None]:
+        """Check if a token was recently closed at a loss (Stop-Loss protection). Prevents double losses."""
+        time_filter = f"-{int(cooldown_hours)} hours"
+        async with self._connect() as conn:
+            await self._setup_conn(conn)
+            cursor = await conn.execute(
+                """SELECT id, token_symbol, pnl_usd, pnl_pct, status, closed_at
+                   FROM paper_trades
+                   WHERE token_address = ? AND status != 'OPEN' AND (status = 'CLOSED_SL' OR pnl_usd < 0)
+                     AND closed_at >= datetime('now', ?)
+                   ORDER BY closed_at DESC LIMIT 1""",
+                (token_address, time_filter)
+            )
+            row = await cursor.fetchone()
+            if row:
+                loss_usd = row["pnl_usd"] or 0
+                loss_pct = row["pnl_pct"] or 0
+                symbol = row["token_symbol"] or token_address[:8]
+                reason = f"{symbol} hit SL ({loss_pct:.1f}%, ${loss_usd:.2f}) within last {int(cooldown_hours)}h"
+                return True, reason
+        return False, None
+
     async def get_trader_reputation(self, handle: str) -> dict:
         """Get trader win-rate and multiplier based on actual performance in our bot."""
         async with self._connect() as conn:

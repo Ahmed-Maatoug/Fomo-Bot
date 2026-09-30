@@ -410,6 +410,13 @@ class AutoTrader:
             logger.info("SKIP: Trader @%s is in COOLDOWN until %s (loss limit protection)", handle, cd_until)
             return None
 
+        # 2.5 Token Cooldown Check (Anti-Double Loss Protection)
+        token_on_cd, cd_reason = await self.db.is_token_on_cooldown(token_addr, cooldown_hours=24.0)
+        if token_on_cd:
+            logger.info("SKIP %s: Token on COOLDOWN (%s) - avoiding repeat losses",
+                        buy.get("token_symbol", token_addr[:8]), cd_reason)
+            return None
+
         try:
             # Get current price
             price_data = await self.market_data.get_token_price(token_addr, chain)
@@ -428,13 +435,13 @@ class AutoTrader:
                             symbol, spike_5m, settings.MAX_5M_SPIKE_PCT)
                 return None
 
-            # Safety check
+            # Safety check (RugCheck + Honeypot + Liquidity)
             safety = await self.token_checker.check_token_safety(token_addr, chain)
             if safety["is_honeypot"]:
-                logger.info("SKIP %s: HONEYPOT", symbol)
+                logger.info("SKIP %s: HONEYPOT / RUG DETECTED (%s)", symbol, safety.get("honeypot_reason", "Unsafe"))
                 return None
             if not safety["is_safe"] and safety["risk_level"] == "HIGH":
-                logger.info("SKIP %s: High risk", symbol)
+                logger.info("SKIP %s: High risk detected (%s)", symbol, ", ".join(safety.get("reasons", [])))
                 return None
 
             # Map trader quality to trust score

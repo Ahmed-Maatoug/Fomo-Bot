@@ -264,9 +264,10 @@ class TelegramControlBot:
             "<b>Traders:</b>\n"
             "/traders - All tracked traders & scores\n"
             "/leaderboard - Top traders by trust score\n\n"
-            "<b>Multi-Account (Friends & VIPs):</b>\n"
+            "<b>Multi-Account & Withdrawals:</b>\n"
             "/wallets - List all connected trading accounts\n"
-            "/addwallet [name] [chain] [addr] [capital] - Connect a new account\n\n"
+            "/addwallet [name] [chain] [addr] [capital] - Connect a new account\n"
+            "/withdraw [addr] [amt] - Withdraw SOL profits on-chain\n\n"
             "<b>Testing:</b>\n"
             "/test [token_address] - Force a paper trade on a token\n"
             "/check [token_address] - Check token safety without trading\n"
@@ -1222,3 +1223,105 @@ class TelegramControlBot:
                 await update.message.reply_text("Failed to update wallet mode.")
         except Exception as e:
             await update.message.reply_text(f"Error: {e}")
+
+    async def _cmd_withdraw(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """
+        Admin-only on-chain SOL withdrawal command.
+        Withdraws profits directly from Kevin's wallet (or any managed wallet) to an external address.
+        """
+        user_id = update.effective_user.id if update.effective_user else 0
+        if settings.TELEGRAM_ADMIN_CHAT_ID and user_id != settings.TELEGRAM_ADMIN_CHAT_ID:
+            await update.message.reply_text("⛔ <b>Unauthorized:</b> Only the bot admin can withdraw funds.", parse_mode=ParseMode.HTML)
+            return
+
+        if not hasattr(self, "solana_trader") or not self.solana_trader:
+            await update.message.reply_text("❌ Solana live execution engine is not active.")
+            return
+
+        args = context.args
+        if not args:
+            await update.message.reply_text(
+                "💸 <b>On-Chain SOL Withdrawal</b>\n━━━━━━━━━━━━━━━━━━━━━\n"
+                "Withdraw your profits from live trading directly to any Solana wallet.\n\n"
+                "<b>Usage:</b>\n"
+                "<code>/withdraw [destination_address] [amount_sol]</code>\n"
+                "<code>/withdraw [destination_address] all</code>\n"
+                "<code>/withdraw [account_name] [destination_address] [amount_sol]</code>\n\n"
+                "<b>Examples:</b>\n"
+                "<code>/withdraw 2cDhzgXZBv8MJckeWeJXoxTswp7xncnQg6LdVJteKGFz 0.5</code>\n"
+                "<code>/withdraw kevin 2cDhzgXZBv8MJckeWeJXoxTswp7xncnQg6LdVJteKGFz all</code>",
+                parse_mode=ParseMode.HTML
+            )
+            return
+
+        # Parse account if first arg matches a wallet name or ID
+        target_priv_key = settings.SOLANA_PRIVATE_KEY
+        target_name = "Kevin"
+        dest_addr = ""
+        amount_sol = 0.0
+
+        if len(args) >= 2:
+            # Check if arg0 is an account name
+            wallet = await self.db.get_wallet_by_name(args[0])
+            if wallet:
+                target_name = wallet["owner_name"]
+                target_priv_key = wallet.get("private_key") or settings.SOLANA_PRIVATE_KEY
+                dest_addr = args[1]
+                amt_str = args[2] if len(args) > 2 else "all"
+            else:
+                dest_addr = args[0]
+                amt_str = args[1]
+        else:
+            dest_addr = args[0]
+            amt_str = "all"
+
+        if not target_priv_key:
+            await update.message.reply_text("❌ No private key available for this account.")
+            return
+
+        if amt_str.lower() in ("all", "max"):
+            amount_sol = 0.0  # transfer_sol will auto-send all available minus gas reserve
+        else:
+            try:
+                amount_sol = float(amt_str)
+                if amount_sol <= 0:
+                    await update.message.reply_text("Amount must be greater than 0 SOL.")
+                    return
+            except ValueError:
+                await update.message.reply_text("Invalid amount. Use a number like <code>0.25</code> or <code>all</code>.")
+                return
+
+        status_msg = await update.message.reply_text("⏳ Processing on-chain withdrawal via Solana RPC...")
+
+        try:
+            res = await self.solana_trader.transfer_sol(
+                private_key_b58=target_priv_key,
+                destination_address=dest_addr,
+                sol_amount=amount_sol
+            )
+
+            if res.get("success"):
+                sent = res.get("amount_sol", 0)
+                rem = res.get("remaining_balance", 0)
+                solscan_url = res.get("solscan_url")
+                sig = res.get("signature")
+
+                await status_msg.edit_text(
+                    f"✅ <b>WITHDRAWAL SUCCESSFUL!</b> 🚀\n━━━━━━━━━━━━━━━━━━━━━\n\n"
+                    f"👤 <b>Account:</b> {target_name}\n"
+                    f"💸 <b>Sent:</b> <b>{sent:.4f} SOL (~${sent * 117.0:.2f})</b>\n"
+                    f"📥 <b>To Address:</b> <code>{dest_addr}</code>\n"
+                    f"💼 <b>Remaining Balance:</b> {rem:.4f} SOL\n\n"
+                    f"🔗 <b>Solscan:</b> <a href=\"{solscan_url}\">View on Solscan</a>\n"
+                    f"🔑 <b>Tx Hash:</b> <code>{sig[:16]}...</code>",
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=False
+                )
+            else:
+                await status_msg.edit_text(
+                    f"❌ <b>Withdrawal Failed:</b>\n\n{res.get('error')}",
+                    parse_mode=ParseMode.HTML
+                )
+        except Exception as e:
+            await status_msg.edit_text(f"❌ Error executing withdrawal: {e}")
+

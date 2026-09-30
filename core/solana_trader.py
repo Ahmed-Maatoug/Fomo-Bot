@@ -8,7 +8,11 @@ import base64
 import logging
 import aiohttp
 from solders.keypair import Keypair
+from solders.pubkey import Pubkey
 from solders.transaction import VersionedTransaction
+from solders.system_program import transfer, TransferParams
+from solders.message import MessageV0
+from solders.hash import Hash
 import base58
 
 logger = logging.getLogger("FOMO.SolanaLive")
@@ -280,4 +284,79 @@ class SolanaLiveTrader:
 
         except Exception as e:
             logger.error("Live sell failed: %s", e, exc_info=True)
+            return {"success": False, "error": str(e)}
+
+    # ──────────────────────────────────────────────
+    #  Withdraw / Transfer SOL
+    # ──────────────────────────────────────────────
+
+    async def transfer_sol(self, private_key_b58: str, destination_address: str, sol_amount: float) -> dict:
+        """
+        Transfer native SOL from wallet to destination_address.
+        Keeps 0.002 SOL for transaction fee if withdrawing full balance.
+        """
+        try:
+            keypair = Keypair.from_base58_string(private_key_b58)
+            user_pub = keypair.pubkey()
+            dest_pub = Pubkey.from_string(destination_address.strip())
+
+            # Check current balance
+            balance = await self.get_sol_balance(str(user_pub))
+            fee_reserve = 0.002
+            if balance <= fee_reserve:
+                return {"success": False, "error": f"Insufficient SOL for gas fees (balance: {balance:.4f} SOL)"}
+
+            # If sol_amount <= 0 or exceeds available, clamp to available minus fee
+            max_withdrawable = balance - fee_reserve
+            if sol_amount <= 0 or sol_amount > max_withdrawable:
+                sol_to_send = max_withdrawable
+            else:
+                sol_to_send = sol_amount
+
+            if sol_to_send <= 0:
+                return {"success": False, "error": "Amount too small to send after gas fee reserve"}
+
+            lamports = int(round(sol_to_send * 1e9))
+
+            # Fetch recent blockhash from RPC
+            session = await self._get_session()
+            payload = {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "getLatestBlockhash",
+                "params": [{"commitment": "confirmed"}]
+            }
+            async with session.post(self.rpc_url, json=payload, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                data = await resp.json()
+                blockhash_str = data.get("result", {}).get("value", {}).get("blockhash")
+                if not blockhash_str:
+                    return {"success": False, "error": "Failed to get recent blockhash from Solana network"}
+
+            ix = transfer(TransferParams(from_pubkey=user_pub, to_pubkey=dest_pub, lamports=lamports))
+            msg = MessageV0.try_compile(
+                payer=user_pub,
+                instructions=[ix],
+                address_lookup_table_accounts=[],
+                recent_blockhash=Hash.from_string(blockhash_str)
+            )
+            tx = VersionedTransaction(msg, [keypair])
+            signed_b64 = base64.b64encode(bytes(tx)).decode("utf-8")
+
+            sig = await self._send_and_confirm(signed_b64)
+            if not sig:
+                return {"success": False, "error": "Solana RPC rejected the transfer transaction"}
+
+            solscan_url = f"https://solscan.io/tx/{sig}"
+            logger.info("⚡ SOL TRANSFER SUCCESS: %.4f SOL -> %s | Tx: %s", sol_to_send, destination_address[:10], solscan_url)
+            return {
+                "success": True,
+                "signature": sig,
+                "solscan_url": solscan_url,
+                "amount_sol": sol_to_send,
+                "remaining_balance": max(0.0, balance - sol_to_send),
+                "from_address": str(user_pub),
+                "to_address": destination_address.strip()
+            }
+        except Exception as e:
+            logger.error("transfer_sol error: %s", e, exc_info=True)
             return {"success": False, "error": str(e)}

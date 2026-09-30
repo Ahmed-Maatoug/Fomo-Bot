@@ -331,6 +331,7 @@ async def main():
         ("wallets", bot._cmd_wallets),
         ("addwallet", bot._cmd_addwallet),
         ("setmode", bot._cmd_setmode),
+        ("withdraw", bot._cmd_withdraw),
         ("recap", bot._cmd_recap),
         ("daily", bot._cmd_recap),
     ]
