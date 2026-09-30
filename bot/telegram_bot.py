@@ -80,6 +80,18 @@ class TelegramControlBot:
                     f"Trader: {trader}\n"
                     f"{details}"
                 )
+            elif action == "TRADE_SCALE_OUT":
+                emoji = "🎯"
+                pnl_pct = event.get("pnl_pct", 0)
+                pnl_usd = event.get("pnl_usd", 0)
+                msg = (
+                    f"{emoji} <b>TP1 HIT (50% SCALE-OUT)</b>\n\n"
+                    f"Token: <b>{token}</b>\n"
+                    f"Gain: <b>+{pnl_pct:.1f}% (+${pnl_usd:.2f})</b>\n"
+                    f"Action: 50% sold into cash profit.\n"
+                    f"Risk Status: Stop Loss moved to <b>BREAKEVEN ($0.00 RISK)</b>!\n"
+                    f"Remaining 50% riding trailing stop."
+                )
             elif action == "PRICE_ERROR":
                 emoji = "!"
                 msg = (
@@ -133,6 +145,29 @@ class TelegramControlBot:
                 except Exception as e:
                     logger.error("Failed to send VIP channel signal: %s", e)
 
+            elif action == "TRADE_SCALE_OUT" and settings.VIP_CHANNEL_ID:
+                pnl_pct = event.get("pnl_pct", 0)
+                pnl_usd = event.get("pnl_usd", 0)
+                vip_scale = (
+                    "🎯 <b>TAKE PROFIT 1 HIT (50% SECURED)!</b> 🚀\n"
+                    "━━━━━━━━━━━━━━━━━━━━━\n"
+                    f"🪙 <b>Token:</b> <code>${token}</code>\n"
+                    f"📈 <b>Gain:</b> <b>+{pnl_pct:.1f}%</b> (+${pnl_usd:.2f})\n"
+                    "🛡️ <b>Action:</b> 50% profit booked to cash!\n"
+                    "🔒 <b>Stop Loss:</b> Moved to <b>BREAKEVEN ($0.00 RISK)</b>!\n"
+                    "🏃 <b>Runner:</b> Remaining 50% trailing for bigger pump!\n"
+                    "━━━━━━━━━━━━━━━━━━━━━\n"
+                    "💎 <i>VIP members locked in risk-free profit!</i>"
+                )
+                try:
+                    await self.app.bot.send_message(
+                        chat_id=settings.VIP_CHANNEL_ID,
+                        text=vip_scale,
+                        parse_mode=ParseMode.HTML
+                    )
+                except Exception as e:
+                    logger.error("Failed to send VIP scale-out notification: %s", e)
+
         return notify_event
 
     # ──────────────────────────────────────────────
@@ -170,6 +205,9 @@ class TelegramControlBot:
             "<b>Traders:</b>\n"
             "/traders - All tracked traders & scores\n"
             "/leaderboard - Top traders by trust score\n\n"
+            "<b>Multi-Account (Friends & VIPs):</b>\n"
+            "/wallets - List all connected trading accounts\n"
+            "/addwallet [name] [chain] [addr] [capital] - Connect a new account\n\n"
             "<b>Testing:</b>\n"
             "/test [token_address] - Force a paper trade on a token\n"
             "/check [token_address] - Check token safety without trading\n"
@@ -691,3 +729,70 @@ class TelegramControlBot:
                 )
             except Exception as e:
                 logger.error("Failed to send VIP close notification: %s", e)
+
+    # ──────────────────────────────────────────────
+    #  Multi-Account / Managed Wallets Commands
+    # ──────────────────────────────────────────────
+
+    async def _cmd_wallets(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """List all connected managed wallets (for friend / VIP client accounts)."""
+        wallets = await self.db.get_managed_wallets()
+        if not wallets:
+            await update.message.reply_text(
+                "<b>No Secondary Wallets Configured</b>\n\n"
+                "To add a wallet for your friend or VIP client, use:\n"
+                "<code>/addwallet [name] [chain] [address] [capital_usd]</code>\n\n"
+                "Example:\n"
+                "<code>/addwallet Friend_Alex solana 7xKX... 50</code>",
+                parse_mode=ParseMode.HTML
+            )
+            return
+
+        msg = "<b>Connected Trading Wallets</b>\n━━━━━━━━━━━━━━━━━━━━━\n\n"
+        for w in wallets:
+            status = "🟢 ACTIVE" if w.get("is_active") else "🔴 PAUSED"
+            addr = w["address"]
+            short_addr = f"{addr[:6]}...{addr[-4:]}" if len(addr) > 12 else addr
+            msg += (
+                f"👤 <b>{w['owner_name']}</b> ({w['chain'].upper()})\n"
+                f"Status: {status}\n"
+                f"Address: <code>{short_addr}</code>\n"
+                f"Allocated Capital: ${w['allocated_capital']:.2f}\n"
+                f"ID: #{w['id']}\n\n"
+            )
+        await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
+
+    async def _cmd_addwallet(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Add a wallet for a friend or VIP subscriber."""
+        args = context.args
+        if len(args) < 3:
+            await update.message.reply_text(
+                "Usage: <code>/addwallet [name] [chain] [address] [optional_capital]</code>\n\n"
+                "Example:\n<code>/addwallet Alex solana 7xKX... 50</code>",
+                parse_mode=ParseMode.HTML
+            )
+            return
+
+        name = args[0]
+        chain = args[1].lower()
+        address = args[2]
+        try:
+            capital = float(args[3]) if len(args) > 3 else 50.0
+        except ValueError:
+            capital = 50.0
+
+        wallet_id = await self.db.add_managed_wallet(
+            owner_name=name,
+            chain=chain,
+            address=address,
+            allocated_capital=capital
+        )
+        await update.message.reply_text(
+            f"✅ <b>Wallet #{wallet_id} Added Successfully!</b>\n\n"
+            f"Owner: <b>{name}</b>\n"
+            f"Chain: {chain.upper()}\n"
+            f"Address: <code>{address}</code>\n"
+            f"Allocated Capital: ${capital:.2f}\n"
+            f"Status: Ready for mirror execution",
+            parse_mode=ParseMode.HTML
+        )

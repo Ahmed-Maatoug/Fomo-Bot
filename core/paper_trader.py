@@ -26,6 +26,9 @@ class PaperTrader:
         self.market_data = market_data
         # Track highest prices for trailing stops: {trade_id: highest_price}
         self._highest_prices = {}
+        # Track scaled-out trades (50% booked at +20%): {trade_id}
+        self._scaled_out_trades = set()
+        self.on_event_callback = None
 
     async def open_position(self, signal_id: int, trader_id: int, token_address: str,
                              token_symbol: str, chain: str, entry_price: float,
@@ -152,7 +155,42 @@ class PaperTrader:
                     closed_positions.append(closed_info)
                     continue
 
-                # ── Check Take Profit ───────────────────
+                # ── Tiered Take-Profit (Scale-Out: Bank 50% at +20% & Breakeven SL) ──
+                is_scaled = trade.get("is_scaled_out") or (trade_id in self._scaled_out_trades)
+                if not is_scaled and price_change_pct >= settings.TIERED_TP1_PCT:
+                    partial_ratio = settings.TIERED_TP1_SELL_RATIO
+                    sell_size = position_size * partial_ratio
+                    partial_pnl_usd = sell_size * (price_change_pct / 100)
+                    new_size = position_size - sell_size
+                    new_sl = entry_price  # Move Stop Loss to Breakeven ($0 risk!)
+
+                    await self.db.record_partial_scale_out(trade_id, partial_pnl_usd, new_size, new_sl)
+                    self._scaled_out_trades.add(trade_id)
+                    trade["position_size_usd"] = new_size
+                    trade["stop_loss_price"] = new_sl
+                    trade["is_scaled_out"] = 1
+                    position_size = new_size
+
+                    logger.info(
+                        "TIERED TP1 (SCALE-OUT): %s surged +%.1f%%! Banked +$%.2f (50%% profit). Stop Loss moved to BREAKEVEN ($0 risk)!",
+                        trade["token_symbol"], price_change_pct, partial_pnl_usd
+                    )
+
+                    if self.on_event_callback:
+                        try:
+                            await self.on_event_callback({
+                                "action": "TRADE_SCALE_OUT",
+                                "trade_id": trade_id,
+                                "token_symbol": trade["token_symbol"],
+                                "pnl_pct": price_change_pct,
+                                "pnl_usd": partial_pnl_usd,
+                                "entry_price": entry_price,
+                                "current_price": current_price
+                            })
+                        except Exception as e:
+                            logger.error("Scale out callback error: %s", e)
+
+                # ── Check Take Profit (TP2 / Runner) ───
                 if current_price >= trade["take_profit_price"]:
                     pnl_pct = ((trade["take_profit_price"] - entry_price) / entry_price) * 100
                     pnl_usd = position_size * (pnl_pct / 100)
@@ -245,6 +283,17 @@ class PaperTrader:
             result_tag, trade["token_symbol"], exit_price,
             pnl_sign, pnl_usd, pnl_sign, pnl_pct, status
         )
+
+        # Update trader reputation and consecutive losses tracker
+        try:
+            await self.db.record_trader_trade_result(
+                trade["trader_id"],
+                pnl_usd > 0,
+                cooldown_losses=settings.TRADER_COOLDOWN_LOSSES,
+                cooldown_hours=settings.TRADER_COOLDOWN_HOURS
+            )
+        except Exception as e:
+            logger.error("Error recording trader result in DB: %s", e)
 
         return {
             "trade_id": trade_id,

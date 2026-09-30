@@ -123,6 +123,31 @@ class Database:
                 CREATE INDEX IF NOT EXISTS idx_traders_trust_score ON traders(trust_score);
             """)
             await conn.commit()
+
+            # Migrations for existing databases
+            migrations = [
+                "ALTER TABLE traders ADD COLUMN consecutive_losses INTEGER DEFAULT 0",
+                "ALTER TABLE traders ADD COLUMN cooldown_until TIMESTAMP",
+                "ALTER TABLE paper_trades ADD COLUMN is_scaled_out BOOLEAN DEFAULT 0",
+                "ALTER TABLE paper_trades ADD COLUMN partial_pnl_usd REAL DEFAULT 0",
+                """CREATE TABLE IF NOT EXISTS managed_wallets (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    owner_name TEXT NOT NULL,
+                    chain TEXT DEFAULT 'solana',
+                    address TEXT NOT NULL,
+                    private_key TEXT,
+                    allocated_capital REAL DEFAULT 50.0,
+                    is_active BOOLEAN DEFAULT 1,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )"""
+            ]
+            for mig in migrations:
+                try:
+                    await conn.execute(mig)
+                    await conn.commit()
+                except Exception:
+                    pass
+
             logger.info("Database initialized successfully at %s", self.db_path)
 
     # ──────────────────────────────────────────────
@@ -515,3 +540,163 @@ class Database:
             cursor = await conn.execute("SELECT COUNT(*) as cnt FROM traders")
             row = await cursor.fetchone()
             return row["cnt"] or 0
+
+    # ──────────────────────────────────────────────
+    #  Optimizations: Trader Cooldown & Reputation
+    # ──────────────────────────────────────────────
+
+    async def record_trader_trade_result(self, trader_id: int, is_win: bool, cooldown_losses: int = 2, cooldown_hours: float = 24.0):
+        """Track wins and consecutive losses per trader; auto-cooldown if threshold hit."""
+        async with self._connect() as conn:
+            await self._setup_conn(conn)
+            cursor = await conn.execute("SELECT consecutive_losses FROM traders WHERE id = ?", (trader_id,))
+            row = await cursor.fetchone()
+            current_losses = row["consecutive_losses"] if row and row["consecutive_losses"] is not None else 0
+
+            if is_win:
+                new_losses = 0
+                await conn.execute(
+                    "UPDATE traders SET consecutive_losses = 0, cooldown_until = NULL WHERE id = ?",
+                    (trader_id,)
+                )
+            else:
+                new_losses = current_losses + 1
+                if new_losses >= cooldown_losses:
+                    cooldown_until = datetime.now(timezone.utc) + timedelta(hours=cooldown_hours)
+                    await conn.execute(
+                        "UPDATE traders SET consecutive_losses = ?, cooldown_until = ? WHERE id = ?",
+                        (new_losses, cooldown_until.isoformat(), trader_id)
+                    )
+                    logger.warning("Trader #%d placed on %dh cooldown after %d consecutive losses",
+                                   trader_id, int(cooldown_hours), new_losses)
+                else:
+                    await conn.execute(
+                        "UPDATE traders SET consecutive_losses = ? WHERE id = ?",
+                        (new_losses, trader_id)
+                    )
+            await conn.commit()
+
+    async def is_trader_on_cooldown(self, handle: str) -> tuple[bool, str | None]:
+        """Check if a trader is currently on cooldown."""
+        async with self._connect() as conn:
+            await self._setup_conn(conn)
+            cursor = await conn.execute(
+                "SELECT cooldown_until, consecutive_losses FROM traders WHERE username = ? OR telegram_user_id = ?",
+                (handle, handle)
+            )
+            row = await cursor.fetchone()
+            if not row or not row["cooldown_until"]:
+                return False, None
+
+            try:
+                cooldown_str = row["cooldown_until"]
+                cooldown_time = datetime.fromisoformat(cooldown_str.replace("Z", "+00:00"))
+                if cooldown_time.tzinfo is None:
+                    cooldown_time = cooldown_time.replace(tzinfo=timezone.utc)
+
+                if datetime.now(timezone.utc) < cooldown_time:
+                    return True, cooldown_str
+            except Exception:
+                pass
+
+            return False, None
+
+    async def get_trader_reputation(self, handle: str) -> dict:
+        """Get trader win-rate and multiplier based on actual performance in our bot."""
+        async with self._connect() as conn:
+            await self._setup_conn(conn)
+            cursor = await conn.execute(
+                """SELECT t.id, t.total_signals, t.winning_signals, t.consecutive_losses,
+                          COUNT(p.id) as trades_count,
+                          SUM(CASE WHEN p.pnl_usd > 0 THEN 1 ELSE 0 END) as wins_count
+                   FROM traders t
+                   LEFT JOIN paper_trades p ON p.trader_id = t.id AND p.status != 'OPEN'
+                   WHERE t.username = ? OR t.telegram_user_id = ?
+                   GROUP BY t.id""",
+                (handle, handle)
+            )
+            row = await cursor.fetchone()
+            if not row or not row["trades_count"]:
+                return {"trades": 0, "wins": 0, "win_rate": 50.0, "size_multiplier": 1.0}
+
+            trades = row["trades_count"] or 0
+            wins = row["wins_count"] or 0
+            win_rate = (wins / trades * 100) if trades > 0 else 50.0
+
+            # Dynamic multiplier:
+            # > 70% WR -> 1.35x (scale up to ~$5.00)
+            # 50 - 70% WR -> 1.0x (standard ~$3.50)
+            # < 40% WR -> 0.5x (downscale to ~$1.50)
+            if trades >= 2:
+                if win_rate >= 70.0:
+                    multiplier = 1.35
+                elif win_rate >= 50.0:
+                    multiplier = 1.0
+                elif win_rate < 40.0:
+                    multiplier = 0.45
+                else:
+                    multiplier = 0.8
+            else:
+                multiplier = 1.0
+
+            return {
+                "trades": trades,
+                "wins": wins,
+                "win_rate": win_rate,
+                "consecutive_losses": row["consecutive_losses"] or 0,
+                "size_multiplier": multiplier
+            }
+
+    async def record_partial_scale_out(self, trade_id: int, partial_pnl_usd: float, new_size_usd: float, new_sl: float):
+        """Update a trade when 50% scale-out is executed."""
+        async with self._connect() as conn:
+            await self._setup_conn(conn)
+            await conn.execute(
+                """UPDATE paper_trades
+                   SET position_size_usd = ?, stop_loss_price = ?, is_scaled_out = 1,
+                       partial_pnl_usd = COALESCE(partial_pnl_usd, 0) + ?
+                   WHERE id = ?""",
+                (new_size_usd, new_sl, partial_pnl_usd, trade_id)
+            )
+            # Credit the partial profit to portfolio
+            await conn.execute(
+                """UPDATE portfolio
+                   SET current_balance = current_balance + ?,
+                       total_pnl_usd = total_pnl_usd + ?,
+                       updated_at = CURRENT_TIMESTAMP""",
+                (partial_pnl_usd, partial_pnl_usd)
+            )
+            await conn.commit()
+
+    # ──────────────────────────────────────────────
+    #  Multi-Wallet Management (For Friend & VIP Clients)
+    # ──────────────────────────────────────────────
+
+    async def add_managed_wallet(self, owner_name: str, chain: str, address: str,
+                                 private_key: str = "", allocated_capital: float = 50.0) -> int:
+        """Add a secondary wallet for multi-account mirror trading."""
+        async with self._connect() as conn:
+            await self._setup_conn(conn)
+            cursor = await conn.execute(
+                """INSERT INTO managed_wallets (owner_name, chain, address, private_key, allocated_capital, is_active)
+                   VALUES (?, ?, ?, ?, ?, 1)""",
+                (owner_name, chain.lower(), address, private_key, allocated_capital)
+            )
+            await conn.commit()
+            return cursor.lastrowid
+
+    async def get_managed_wallets(self) -> list[dict]:
+        """Get all registered managed wallets."""
+        async with self._connect() as conn:
+            await self._setup_conn(conn)
+            cursor = await conn.execute("SELECT * FROM managed_wallets ORDER BY id ASC")
+            rows = await cursor.fetchall()
+            return [dict(r) for r in rows]
+
+    async def delete_managed_wallet(self, wallet_id: int) -> bool:
+        """Remove a managed wallet."""
+        async with self._connect() as conn:
+            await self._setup_conn(conn)
+            cursor = await conn.execute("DELETE FROM managed_wallets WHERE id = ?", (wallet_id,))
+            await conn.commit()
+            return cursor.rowcount > 0

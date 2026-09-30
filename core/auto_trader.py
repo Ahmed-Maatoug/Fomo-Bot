@@ -396,6 +396,19 @@ class AutoTrader:
         token_addr = buy["token_address"]
         chain = buy.get("chain", "solana")
 
+        # 1. Chain Filter
+        allowed_chains = [c.strip().lower() for c in settings.ALLOWED_CHAINS.split(",") if c.strip()]
+        if allowed_chains and chain.lower() not in allowed_chains:
+            logger.info("SKIP %s: Chain '%s' not allowed in settings", buy.get("token_symbol", token_addr[:12]), chain)
+            return None
+
+        # 2. Trader Cooldown Check (Auto-Blacklist)
+        handle = buy.get("trader_handle", "")
+        on_cooldown, cd_until = await self.db.is_trader_on_cooldown(handle)
+        if on_cooldown:
+            logger.info("SKIP: Trader @%s is in COOLDOWN until %s (loss limit protection)", handle, cd_until)
+            return None
+
         try:
             # Get current price
             price_data = await self.market_data.get_token_price(token_addr, chain)
@@ -407,6 +420,13 @@ class AutoTrader:
             symbol = price_data.get("symbol") or buy.get("token_symbol") or "UNKNOWN"
             liquidity = price_data.get("liquidity_usd", 0)
 
+            # 3. Anti-Chasing Spike Filter (Top-Buy Protection)
+            spike_5m = price_data.get("price_change_5m", 0)
+            if spike_5m >= settings.MAX_5M_SPIKE_PCT:
+                logger.info("SKIP %s: Overextended 5m candle (+%.1f%% >= %.1f%%) - avoiding buying the top",
+                            symbol, spike_5m, settings.MAX_5M_SPIKE_PCT)
+                return None
+
             # Safety check
             safety = await self.token_checker.check_token_safety(token_addr, chain)
             if safety["is_honeypot"]:
@@ -417,7 +437,6 @@ class AutoTrader:
                 return None
 
             # Map trader quality to trust score
-            # More followers + higher PnL = higher trust
             followers = buy.get("trader_followers", 0)
             pnl = buy.get("trader_pnl", 0)
 
@@ -432,9 +451,18 @@ class AutoTrader:
             else:
                 trust_score = 62
 
+            # 4. Adaptive Trader Reputation Multiplier
+            reputation = await self.db.get_trader_reputation(handle)
+            size_multiplier = reputation.get("size_multiplier", 1.0)
+            if reputation.get("win_rate", 50) >= 70.0 and reputation.get("trades", 0) >= 2:
+                trust_score = min(92, trust_score + 8)
+            elif reputation.get("win_rate", 50) < 40.0 and reputation.get("trades", 0) >= 2:
+                trust_score = max(50, trust_score - 12)
+
             # Position sizing & risk management
             current_balance = portfolio["current_balance"]
             position_size = self.risk_manager.calculate_position_size(trust_score, current_balance)
+            position_size = round(position_size * size_multiplier, 2)
             if position_size <= 0:
                 return None
 

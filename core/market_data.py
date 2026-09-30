@@ -37,11 +37,14 @@ class MarketData:
                     
                 best_pair = max(chain_pairs, key=lambda x: x.get("liquidity", {}).get("usd", 0))
                 
+                price_change = best_pair.get("priceChange", {})
                 return {
-                    "price_usd": float(best_pair.get("priceUsd", 0)),
-                    "price_change_24h": float(best_pair.get("priceChange", {}).get("h24", 0)),
-                    "volume_24h": float(best_pair.get("volume", {}).get("h24", 0)),
-                    "liquidity_usd": float(best_pair.get("liquidity", {}).get("usd", 0)),
+                    "price_usd": float(best_pair.get("priceUsd", 0) or 0),
+                    "price_change_5m": float(price_change.get("m5", 0) or 0),
+                    "price_change_1h": float(price_change.get("h1", 0) or 0),
+                    "price_change_24h": float(price_change.get("h24", 0) or 0),
+                    "volume_24h": float(best_pair.get("volume", {}).get("h24", 0) or 0),
+                    "liquidity_usd": float(best_pair.get("liquidity", {}).get("usd", 0) or 0),
                     "pair_address": best_pair.get("pairAddress"),
                     "dex": best_pair.get("dexId"),
                     "symbol": best_pair.get("baseToken", {}).get("symbol"),

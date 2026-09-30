@@ -225,6 +225,8 @@ async def main():
         ("test", bot._cmd_test),
         ("check", bot._cmd_check),
         ("price", bot._cmd_price),
+        ("wallets", bot._cmd_wallets),
+        ("addwallet", bot._cmd_addwallet),
     ]
     for cmd_name, handler in commands:
         app.add_handler(CommandHandler(cmd_name, handler))
@@ -233,8 +235,9 @@ async def main():
     app.add_handler(listener.get_handler())
     bot.app = app
 
-    # Give auto_trader the notification callback for real-time WebSocket trades
+    # Give auto_trader and paper_trader the notification callback for real-time and scale-out alerts
     auto_trader._notify_fn = event_callback
+    paper_trader.on_event_callback = event_callback
 
     # Start background tasks
     tasks = [

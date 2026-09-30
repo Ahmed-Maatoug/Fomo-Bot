@@ -33,6 +33,19 @@ TRAILING_STOP_DISTANCE_PCT = float(os.getenv("TRAILING_STOP_DISTANCE_PCT", "5"))
 MAX_DAILY_LOSS_PCT = float(os.getenv("MAX_DAILY_LOSS_PCT", "8"))
 POSITION_TIMEOUT_HOURS = float(os.getenv("POSITION_TIMEOUT_HOURS", "6"))
 
+# Optimizations: Chain Filtering & Spike Protection
+ALLOWED_CHAINS = os.getenv("ALLOWED_CHAINS", "solana,base,bsc,robinhood,ethereum").lower()
+MAX_5M_SPIKE_PCT = float(os.getenv("MAX_5M_SPIKE_PCT", "45.0"))
+
+# Optimizations: Trader Reputation & Cooldown
+TRADER_COOLDOWN_LOSSES = int(os.getenv("TRADER_COOLDOWN_LOSSES", "2"))
+TRADER_COOLDOWN_HOURS = float(os.getenv("TRADER_COOLDOWN_HOURS", "24.0"))
+
+# Optimizations: Tiered Take-Profit (Scale-Out)
+TIERED_TP1_PCT = float(os.getenv("TIERED_TP1_PCT", "20.0"))
+TIERED_TP1_SELL_RATIO = float(os.getenv("TIERED_TP1_SELL_RATIO", "0.50"))
+TIERED_TP2_PCT = float(os.getenv("TIERED_TP2_PCT", "40.0"))
+
 # Trader Trust Score Thresholds
 MIN_SIGNALS_FOR_SCORING = int(os.getenv("MIN_SIGNALS_FOR_SCORING", "5"))
 MIN_TRUST_SCORE_TO_COPY = float(os.getenv("MIN_TRUST_SCORE_TO_COPY", "60"))
