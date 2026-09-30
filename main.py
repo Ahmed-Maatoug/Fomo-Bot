@@ -85,18 +85,51 @@ async def auto_trade_loop(auto_trader: AutoTrader, notify_fn):
 
 from aiohttp import web
 
-async def start_health_server(port: int, db: Database):
+async def start_health_server(port: int, db: Database, market_data: MarketData):
     """Lightweight HTTP server for cloud health checks (Render, Koyeb, etc.)."""
     async def handle_ping(request):
         try:
             portfolio = await db.get_portfolio()
+            open_trades = await db.get_open_trades()
+
+            positions_data = []
+            for t in open_trades:
+                entry = t.get("entry_price", 0)
+                cur_price = entry
+                pnl_pct = 0.0
+                pnl_usd = 0.0
+                try:
+                    pinfo = await market_data.get_token_price(t["token_address"], t["chain"])
+                    if pinfo and pinfo.get("price_usd", 0) > 0:
+                        cur_price = pinfo["price_usd"]
+                        pnl_pct = ((cur_price - entry) / entry * 100) if entry > 0 else 0.0
+                        pnl_usd = t.get("position_size_usd", 0) * (pnl_pct / 100)
+                except Exception:
+                    pass
+
+                positions_data.append({
+                    "symbol": t.get("token_symbol"),
+                    "chain": t.get("chain"),
+                    "entry_price": entry,
+                    "current_price": cur_price,
+                    "pnl_pct": round(pnl_pct, 2),
+                    "pnl_usd": round(pnl_usd, 2),
+                    "is_winning": pnl_pct > 0,
+                    "size_usd": t.get("position_size_usd"),
+                    "stop_loss": t.get("stop_loss_price"),
+                    "take_profit": t.get("take_profit_price"),
+                    "trader": t.get("display_name") or t.get("username") or "Elite Trader"
+                })
+
             return web.json_response({
                 "status": "online",
                 "app": "FOMO Copy Trading Bot",
                 "balance": round(portfolio["current_balance"], 2) if portfolio else 100.0,
                 "realized_pnl": round(portfolio["total_pnl_usd"], 2) if portfolio else 0.0,
                 "trades": portfolio["total_trades"] if portfolio else 0,
-                "wins": portfolio["winning_trades"] if portfolio else 0
+                "wins": portfolio["winning_trades"] if portfolio else 0,
+                "open_trades_count": len(open_trades),
+                "open_positions": positions_data
             })
         except Exception as e:
             return web.json_response({"status": "online", "error": str(e)})
@@ -281,7 +314,7 @@ async def main():
 
     port = int(os.getenv("PORT", "0"))
     if port > 0:
-        tasks.append(asyncio.create_task(start_health_server(port, db), name="health_server"))
+        tasks.append(asyncio.create_task(start_health_server(port, db, market_data), name="health_server"))
 
     logger.info("Starting Telegram bot + Auto Trader...")
     logger.info("The bot will now AUTOMATICALLY find and copy elite traders!")

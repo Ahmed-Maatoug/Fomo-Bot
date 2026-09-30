@@ -385,7 +385,7 @@ class TelegramControlBot:
             await update.message.reply_text(f"Error: {e}")
 
     async def _cmd_positions(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Show current open positions."""
+        """Show current open positions with live price and real-time PnL."""
         try:
             positions = await self.paper_trader.get_open_positions_async()
 
@@ -393,20 +393,38 @@ class TelegramControlBot:
                 await update.message.reply_text("No open positions. Use /test [token] to open a test trade!")
                 return
 
-            msg = "<b>Open Positions</b>\n========================\n\n"
+            msg = "<b>Open Positions & Live PnL</b>\n━━━━━━━━━━━━━━━━━━━━━\n\n"
 
             for pos in positions:
                 trader_name = pos.get("display_name", "Unknown")
-                sl_pct = ((pos["stop_loss_price"] - pos["entry_price"]) / pos["entry_price"]) * 100
-                tp_pct = ((pos["take_profit_price"] - pos["entry_price"]) / pos["entry_price"]) * 100
+                entry = pos["entry_price"]
+                sl_pct = ((pos["stop_loss_price"] - entry) / entry) * 100
+                tp_pct = ((pos["take_profit_price"] - entry) / entry) * 100
+
+                cur_price = entry
+                pnl_pct = 0.0
+                pnl_usd = 0.0
+                if self.market_data:
+                    try:
+                        pinfo = await self.market_data.get_token_price(pos["token_address"], pos["chain"])
+                        if pinfo and pinfo.get("price_usd", 0) > 0:
+                            cur_price = pinfo["price_usd"]
+                            pnl_pct = ((cur_price - entry) / entry) * 100
+                            pnl_usd = pos["position_size_usd"] * (pnl_pct / 100)
+                    except Exception:
+                        pass
+
+                status_emoji = "🟢 WINNING" if pnl_pct > 0 else ("🔴 LOSING" if pnl_pct < 0 else "⚪ EVEN")
+                pnl_sign = "+" if pnl_pct >= 0 else ""
 
                 msg += (
-                    f"[OPEN] <b>{pos['token_symbol']}</b> ({pos['chain']})\n"
-                    f"   Entry: ${pos['entry_price']:.10f}\n"
-                    f"   Size: ${pos['position_size_usd']:.2f}\n"
-                    f"   SL: ${pos['stop_loss_price']:.10f} ({sl_pct:+.1f}%)\n"
-                    f"   TP: ${pos['take_profit_price']:.10f} ({tp_pct:+.1f}%)\n"
-                    f"   Trader: {trader_name}\n\n"
+                    f"🪙 <b>{pos['token_symbol']}</b> ({pos['chain'].upper()}) — {status_emoji}\n"
+                    f"   <b>Live PnL:</b> <b>{pnl_sign}{pnl_pct:.2f}% ({pnl_sign}${pnl_usd:.2f})</b>\n"
+                    f"   <b>Live Price:</b> ${cur_price:.8f}\n"
+                    f"   <b>Entry Price:</b> ${entry:.8f} | Size: ${pos['position_size_usd']:.2f}\n"
+                    f"   🛑 <b>SL:</b> ${pos['stop_loss_price']:.8f} ({sl_pct:+.1f}%)\n"
+                    f"   🎯 <b>TP:</b> ${pos['take_profit_price']:.8f} ({tp_pct:+.1f}%)\n"
+                    f"   👤 <b>Trader:</b> {trader_name}\n\n"
                 )
 
             await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
