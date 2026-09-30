@@ -125,9 +125,13 @@ async def start_health_server(port: int, db: Database, market_data: MarketData):
                     "trader": t.get("display_name") or t.get("username") or "Elite Trader"
                 })
 
+            wallets = await db.get_managed_wallets()
             return web.json_response({
                 "status": "online",
                 "app": "FOMO Copy Trading Bot",
+                "version": "2.5-multi-account",
+                "mode": settings.TRADING_MODE,
+                "accounts": [w["owner_name"] for w in wallets],
                 "balance": round(portfolio["current_balance"], 2) if portfolio else 100.0,
                 "realized_pnl": round(portfolio["total_pnl_usd"], 2) if portfolio else 0.0,
                 "trades": portfolio["total_trades"] if portfolio else 0,
