@@ -807,14 +807,24 @@ class TelegramControlBot:
                 take_profit_price=tp_price
             )
 
+            # Check if trade was executed live
+            open_trades = await self.db.get_open_trades()
+            current_t = next((t for t in open_trades if t["id"] == trade_id), None)
+            is_live_trade = bool(current_t and current_t.get("is_live"))
+            tx_h = current_t.get("tx_hash") if current_t else None
+
+            title = "⚡ <b>LIVE ON-CHAIN TRADE OPENED (Test)</b>" if is_live_trade else "📝 <b>PAPER TRADE OPENED (Test)</b>"
+            solscan_line = f"\n🔗 <b>Solscan:</b> <a href=\"https://solscan.io/tx/{tx_h}\">View on Solscan</a>\n" if tx_h else ""
+
             trade_msg = (
-                f"<b>PAPER TRADE OPENED (Test)</b>\n"
+                f"{title}\n"
                 f"========================\n\n"
                 f"Trade ID: #{trade_id}\n"
                 f"Token: <b>{symbol}</b>\n"
                 f"Chain: {chain}\n"
                 f"Entry: ${entry_price:.10f}\n"
-                f"Size: ${position_size:.2f}\n\n"
+                f"Size: ${position_size:.2f}\n"
+                f"{solscan_line}\n"
                 f"<b>Risk Management:</b>\n"
                 f"Stop Loss: ${sl_price:.10f} ({sl_pct:.1f}%)\n"
                 f"Take Profit: ${tp_price:.10f} (+{tp_pct:.1f}%)\n"
@@ -822,11 +832,11 @@ class TelegramControlBot:
                 f"Max Loss: ${max_loss:.2f} ({settings.MAX_RISK_PER_TRADE_PCT}% of balance)\n"
                 f"Trailing Stop: Activates at +{settings.TRAILING_STOP_ACTIVATION_PCT}%\n"
                 f"Timeout: {settings.POSITION_TIMEOUT_HOURS}h\n\n"
-                f"Bot checks SL/TP every 60s.\n"
+                f"Bot checks SL/TP every 15s.\n"
                 f"/positions - see live status\n"
                 f"/portfolio - see your balance"
             )
-            await update.message.reply_text(trade_msg, parse_mode=ParseMode.HTML)
+            await update.message.reply_text(trade_msg, parse_mode=ParseMode.HTML, disable_web_page_preview=False)
 
         except Exception as e:
             logger.error("Test command error: %s", e, exc_info=True)
