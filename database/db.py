@@ -790,6 +790,13 @@ class Database:
         """Update a trade when a tiered scale-out (TP1 or TP2) is executed."""
         async with self._connect() as conn:
             await self._setup_conn(conn)
+            # Find previous position size to release principal back to available balance
+            cursor = await conn.execute("SELECT position_size_usd FROM paper_trades WHERE id = ?", (trade_id,))
+            row = await cursor.fetchone()
+            prev_size = row["position_size_usd"] if row else new_size_usd
+            principal_released = max(0.0, prev_size - new_size_usd)
+            total_returned = principal_released + partial_pnl_usd
+
             await conn.execute(
                 """UPDATE paper_trades
                    SET position_size_usd = ?, stop_loss_price = ?, is_scaled_out = ?,
@@ -797,13 +804,13 @@ class Database:
                    WHERE id = ?""",
                 (new_size_usd, new_sl, scale_stage, partial_pnl_usd, trade_id)
             )
-            # Credit the partial profit to portfolio
+            # Credit the returned principal + partial profit to portfolio
             await conn.execute(
                 """UPDATE portfolio
                    SET current_balance = current_balance + ?,
                        total_pnl_usd = total_pnl_usd + ?,
                        updated_at = CURRENT_TIMESTAMP""",
-                (partial_pnl_usd, partial_pnl_usd)
+                (total_returned, partial_pnl_usd)
             )
             await conn.commit()
 

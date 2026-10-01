@@ -240,7 +240,7 @@ class PaperTrader:
                                 private_key_b58=settings.SOLANA_PRIVATE_KEY,
                                 token_mint=trade["token_address"],
                                 sell_ratio=partial_ratio,
-                                slippage_bps=300
+                                slippage_bps=500
                             )
                             if sell_res.get("success"):
                                 logger.info("⚡ LIVE TP1 CONFIRMED on Solscan: %s", sell_res.get("solscan_url"))
@@ -289,7 +289,7 @@ class PaperTrader:
                                 private_key_b58=settings.SOLANA_PRIVATE_KEY,
                                 token_mint=trade["token_address"],
                                 sell_ratio=partial_ratio,
-                                slippage_bps=300
+                                slippage_bps=500
                             )
                             if sell_res.get("success"):
                                 logger.info("⚡ LIVE TP2 CONFIRMED on Solscan: %s", sell_res.get("solscan_url"))
@@ -390,7 +390,7 @@ class PaperTrader:
                     private_key_b58=settings.SOLANA_PRIVATE_KEY,
                     token_mint=trade["token_address"],
                     sell_ratio=1.0,
-                    slippage_bps=350
+                    slippage_bps=500
                 )
                 if sell_res.get("success"):
                     exit_tx = sell_res.get("signature")
