@@ -348,33 +348,75 @@ class SolanaLiveTrader:
     async def sell_token_for_sol(self, private_key_b58: str, token_mint: str,
                                  sell_ratio: float = 1.0, slippage_bps: int = 350) -> dict:
         """
-        Execute real live sell: swap TOKEN -> SOL via Jupiter.
+        Execute real live sell: swap TOKEN -> USDC via Jupiter.
         sell_ratio: 0.40 (TP1 40%), 0.50 (TP2), or 1.0 (Full exit / Stop Loss).
+        Sells into USDC (not SOL) since Kevin's capital is denominated in USDC.
         """
         try:
             keypair = Keypair.from_base58_string(private_key_b58)
             user_pub = str(keypair.pubkey())
 
-            # Get token balance
+            # Get token balance — try both SPL Token and Token-2022 programs
             token_bal = await self.get_token_balance(user_pub, token_mint)
             raw_available = token_bal.get("raw_amount", 0)
+
+            # If standard SPL Token returned 0, try Token-2022 ATA
             if raw_available <= 0:
-                return {"success": False, "error": "Zero token balance in wallet"}
+                try:
+                    token2022_program = Pubkey.from_string("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb")
+                    wallet_pubkey = Pubkey.from_string(user_pub.strip())
+                    mint_pubkey = Pubkey.from_string(token_mint.strip())
+                    seeds = [bytes(wallet_pubkey), bytes(token2022_program), bytes(mint_pubkey)]
+                    ata_program = Pubkey.from_string("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL")
+                    ata2022, _ = Pubkey.find_program_address(seeds, ata_program)
+                    session = await self._get_session()
+                    payload = {
+                        "jsonrpc": "2.0", "id": 1,
+                        "method": "getTokenAccountBalance",
+                        "params": [str(ata2022)]
+                    }
+                    for endpoint in self.rpc_urls:
+                        try:
+                            async with session.post(endpoint, json=payload, timeout=aiohttp.ClientTimeout(total=8)) as resp:
+                                if resp.status == 200:
+                                    data = await resp.json()
+                                    result = data.get("result")
+                                    if isinstance(result, dict) and "value" in result:
+                                        val = result["value"]
+                                        raw_available = int(val.get("amount", 0) or 0)
+                                        if raw_available > 0:
+                                            logger.info("Found %d tokens via Token-2022 ATA for %s", raw_available, token_mint[:10])
+                                            break
+                        except Exception:
+                            pass
+                except Exception as e:
+                    logger.debug("Token-2022 ATA lookup failed: %s", e)
+
+            if raw_available <= 0:
+                return {"success": False, "error": "Zero token balance in wallet (checked both SPL Token and Token-2022)"}
 
             sell_raw = int(raw_available * sell_ratio)
             if sell_raw <= 0:
                 sell_raw = raw_available
 
-            logger.info("Executing LIVE SELL: Swapping %d / %d tokens of %s -> SOL for %s...",
+            logger.info("Executing LIVE SELL: Swapping %d / %d tokens of %s -> USDC for %s...",
                         sell_raw, raw_available, token_mint[:10], user_pub[:8])
 
-            # Step 1: Quote
-            quote = await self._get_quote(token_mint, SOL_MINT, sell_raw, slippage_bps)
+            # Step 1: Quote — sell TOKEN -> USDC (preserves capital in USDC)
+            quote = await self._get_quote(token_mint, USDC_MINT, sell_raw, slippage_bps)
             if not quote:
-                return {"success": False, "error": "No liquidity route available to sell on Jupiter"}
+                # Fallback: try TOKEN -> SOL if no USDC route exists
+                logger.info("No USDC route for %s, falling back to SOL exit...", token_mint[:10])
+                quote = await self._get_quote(token_mint, SOL_MINT, sell_raw, slippage_bps)
+                if not quote:
+                    return {"success": False, "error": "No liquidity route available to sell on Jupiter (tried USDC and SOL)"}
 
-            out_sol_lamports = int(quote.get("outAmount", 0) or 0)
-            out_sol = out_sol_lamports / 1e9
+            out_amount = int(quote.get("outAmount", 0) or 0)
+            output_mint = quote.get("outputMint", USDC_MINT)
+            if output_mint == USDC_MINT:
+                out_display = f"${out_amount / 1e6:.2f} USDC"
+            else:
+                out_display = f"{out_amount / 1e9:.4f} SOL"
 
             # Step 2: Swap Transaction
             swap_b64 = await self._build_swap_tx(quote, user_pub)
@@ -393,14 +435,15 @@ class SolanaLiveTrader:
                 return {"success": False, "error": "Sell transaction rejected by Solana RPC"}
 
             solscan_url = f"https://solscan.io/tx/{sig}"
-            logger.info("✅ LIVE SELL SUCCESSFUL! Received ~%.4f SOL. Tx: %s", out_sol, solscan_url)
+            logger.info("✅ LIVE SELL SUCCESSFUL! Received %s. Tx: %s", out_display, solscan_url)
 
             return {
                 "success": True,
                 "signature": sig,
                 "solscan_url": solscan_url,
                 "tokens_sold_raw": sell_raw,
-                "sol_received": out_sol,
+                "sol_received": out_amount / 1e9 if output_mint != USDC_MINT else 0,
+                "usdc_received": out_amount / 1e6 if output_mint == USDC_MINT else 0,
                 "wallet": user_pub
             }
 
