@@ -271,9 +271,13 @@ async def main():
     # Live Trading & Wallet Balance Check
     live_active = settings.TRADING_MODE == "LIVE"
     live_sol_balance = 0.0
+    live_usdc_balance = 0.0
     if settings.SOLANA_WALLET_ADDRESS:
         try:
             live_sol_balance = await solana_trader.get_sol_balance(settings.SOLANA_WALLET_ADDRESS)
+            live_usdc_balance = await solana_trader.get_usdc_balance(settings.SOLANA_WALLET_ADDRESS)
+            total_usd_val = round(live_usdc_balance + (live_sol_balance * 117.0), 2)
+
             # Register in managed_wallets if not already present
             existing_wallets = await db.get_managed_wallets()
             matched = [w for w in existing_wallets if w["address"] == settings.SOLANA_WALLET_ADDRESS]
@@ -283,7 +287,7 @@ async def main():
                     chain="solana",
                     address=settings.SOLANA_WALLET_ADDRESS,
                     private_key=settings.SOLANA_PRIVATE_KEY,
-                    allocated_capital=round(live_sol_balance * 117.0, 2) if live_sol_balance > 0 else 100.0
+                    allocated_capital=total_usd_val if total_usd_val > 0 else 100.0
                 )
                 if live_active:
                     await db.set_wallet_mode(wid, "LIVE")
@@ -300,10 +304,11 @@ async def main():
     portfolio = await db.get_portfolio()
     logger.info("-------------------------------------------")
     logger.info("  FOMO Copy Trading Bot - READY")
-    logger.info("  Execution Mode: %s", "⚡ LIVE TRADING (Real SOL Swaps)" if live_active else "📝 PAPER TRADING")
+    logger.info("  Execution Mode: %s", "⚡ LIVE TRADING (Real On-Chain Swaps)" if live_active else "📝 PAPER TRADING")
     if live_active:
         logger.info("  Live Wallet: %s", settings.SOLANA_WALLET_ADDRESS)
-        logger.info("  Live On-Chain Balance: %.4f SOL (~$%.2f USD)", live_sol_balance, live_sol_balance * 117.0)
+        logger.info("  Live On-Chain Balance: %.4f SOL (~$%.2f USD) | USDC: $%.2f",
+                    live_sol_balance, live_sol_balance * 117.0, live_usdc_balance)
     logger.info("  Portfolio Balance: $%.2f", portfolio["current_balance"] if portfolio else settings.PAPER_TRADING_BALANCE)
     logger.info("  Max Risk/Trade: %s%%", settings.MAX_RISK_PER_TRADE_PCT)
     logger.info("  Max Positions: %d", settings.MAX_OPEN_POSITIONS)

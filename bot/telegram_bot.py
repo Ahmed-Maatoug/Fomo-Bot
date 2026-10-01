@@ -340,13 +340,14 @@ class TelegramControlBot:
                 mode = (wallet.get("trading_mode") or "PAPER").upper()
                 mode_badge = "⚡ LIVE TRADING (Real Funds)" if mode == "LIVE" else "📝 PAPER TRADING (Simulated)"
 
-                # Fetch on-chain SOL balance if Solana wallet
+                # Fetch on-chain SOL & USDC balance if Solana wallet
                 on_chain_str = ""
                 if wallet["chain"].lower() == "solana" and hasattr(self, "solana_trader") and self.solana_trader:
                     try:
                         sol_bal = await self.solana_trader.get_sol_balance(wallet["address"])
+                        usdc_bal = await self.solana_trader.get_usdc_balance(wallet["address"])
                         sol_usd = sol_bal * 117.0
-                        on_chain_str = f"💰 <b>On-Chain Balance:</b> <b>{sol_bal:.4f} SOL</b> (~${sol_usd:,.2f} USD)\n"
+                        on_chain_str = f"💰 <b>On-Chain Funds:</b> <b>{sol_bal:.4f} SOL</b> (~${sol_usd:,.2f}) | <b>${usdc_bal:.2f} USDC</b>\n"
                     except Exception:
                         pass
 
@@ -1128,7 +1129,8 @@ class TelegramControlBot:
             if w["chain"].lower() == "solana" and hasattr(self, "solana_trader") and self.solana_trader:
                 try:
                     sol_bal = await self.solana_trader.get_sol_balance(addr)
-                    bal_str = f"\nOn-Chain SOL: <b>{sol_bal:.4f} SOL (~${sol_bal * 117.0:.2f})</b>"
+                    usdc_bal = await self.solana_trader.get_usdc_balance(addr)
+                    bal_str = f"\nOn-Chain: <b>{sol_bal:.4f} SOL</b> | <b>${usdc_bal:.2f} USDC</b>"
                 except Exception:
                     pass
 

@@ -165,6 +165,8 @@ class AutoTrader:
                 return actions
 
             open_trades = await self.db.get_open_trades()
+            if settings.TRADING_MODE == "LIVE":
+                open_trades = [t for t in open_trades if t.get("chain", "").lower() == "solana"]
             if len(open_trades) >= settings.MAX_OPEN_POSITIONS:
                 return actions
 
@@ -397,7 +399,12 @@ class AutoTrader:
         token_addr = buy["token_address"]
         chain = buy.get("chain", "solana")
 
-        # 1. Chain Filter
+        # 1. Chain Filter (In LIVE mode, lock to Solana only to protect live wallet)
+        if settings.TRADING_MODE == "LIVE" and chain.lower() != "solana":
+            logger.debug("SKIP %s: Chain '%s' ignored in LIVE mode (only Solana allowed)",
+                         buy.get("token_symbol", token_addr[:12]), chain)
+            return None
+
         allowed_chains = [c.strip().lower() for c in settings.ALLOWED_CHAINS.split(",") if c.strip()]
         if allowed_chains and chain.lower() not in allowed_chains:
             logger.info("SKIP %s: Chain '%s' not allowed in settings", buy.get("token_symbol", token_addr[:12]), chain)

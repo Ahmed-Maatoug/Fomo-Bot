@@ -74,25 +74,23 @@ class PaperTrader:
                 except Exception:
                     pass
 
-                sol_to_spend = round(position_size_usd / sol_price, 4)
-                # Bounds: minimum 0.02 SOL, maximum 0.20 SOL for safety
-                sol_to_spend = max(0.02, min(sol_to_spend, 0.20))
+                logger.info("Executing LIVE ON-CHAIN BUY: Spending $%.2f on %s via Jupiter...",
+                            position_size_usd, token_symbol)
 
-                logger.info("Executing LIVE ON-CHAIN BUY: Spending %.4f SOL on %s via Jupiter...",
-                            sol_to_spend, token_symbol)
-
-                buy_res = await self.solana_trader.buy_token_with_sol(
+                buy_res = await self.solana_trader.buy_token(
                     private_key_b58=settings.SOLANA_PRIVATE_KEY,
                     token_mint=token_address,
-                    sol_amount=sol_to_spend,
-                    slippage_bps=300
+                    amount_usd=position_size_usd,
+                    slippage_bps=300,
+                    sol_price=sol_price
                 )
 
                 if buy_res.get("success"):
                     is_live = True
                     tx_hash = buy_res.get("signature")
                     tokens_held = float(buy_res.get("estimated_tokens", 0) or 0)
-                    logger.info("⚡ LIVE BUY SUCCESS! Signature: %s", tx_hash)
+                    used_curr = buy_res.get("currency_used", "SOL")
+                    logger.info("⚡ LIVE BUY SUCCESS via %s! Signature: %s", used_curr, tx_hash)
                 else:
                     logger.error("Live buy failed on Jupiter: %s. Aborting trade.", buy_res.get("error"))
                     if self.on_event_callback:

@@ -22,14 +22,19 @@ JUPITER_API_URLS = [
     "https://public.jupiterapi.com",
 ]
 SOL_MINT = "So11111111111111111111111111111111111111112"
-DEFAULT_RPC = "https://api.mainnet-beta.solana.com"
+USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+DEFAULT_RPCS = [
+    "https://api.mainnet-beta.solana.com",
+    "https://solana-rpc.publicnode.com"
+]
 
 
 class SolanaLiveTrader:
     """Handles real on-chain Solana swaps for copy-trading using Jupiter Aggregator."""
 
-    def __init__(self, rpc_url: str = DEFAULT_RPC):
-        self.rpc_url = rpc_url
+    def __init__(self, rpc_url: str = None):
+        self.rpc_urls = [rpc_url] if rpc_url else list(DEFAULT_RPCS)
+        self.rpc_url = self.rpc_urls[0]
         self._session = None
 
     async def _get_session(self) -> aiohttp.ClientSession:
@@ -48,7 +53,7 @@ class SolanaLiveTrader:
     # ──────────────────────────────────────────────
 
     async def get_sol_balance(self, pubkey_str: str) -> float:
-        """Fetch native SOL balance in SOL units."""
+        """Fetch native SOL balance in SOL units with multi-RPC failover."""
         session = await self._get_session()
         payload = {
             "jsonrpc": "2.0",
@@ -56,14 +61,21 @@ class SolanaLiveTrader:
             "method": "getBalance",
             "params": [pubkey_str]
         }
-        try:
-            async with session.post(self.rpc_url, json=payload, timeout=aiohttp.ClientTimeout(total=10)) as resp:
-                data = await resp.json()
-                lamports = data.get("result", {}).get("value", 0)
-                return lamports / 1e9
-        except Exception as e:
-            logger.error("Failed to get SOL balance for %s: %s", pubkey_str[:12], e)
-            return 0.0
+        for endpoint in self.rpc_urls:
+            try:
+                async with session.post(endpoint, json=payload, timeout=aiohttp.ClientTimeout(total=8)) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        lamports = data.get("result", {}).get("value", 0)
+                        return lamports / 1e9
+            except Exception as e:
+                logger.warning("RPC %s get_sol_balance error for %s: %s", endpoint[:30], pubkey_str[:12], e)
+        return 0.0
+
+    async def get_usdc_balance(self, pubkey_str: str) -> float:
+        """Fetch USDC SPL token balance."""
+        tok = await self.get_token_balance(pubkey_str, USDC_MINT)
+        return float(tok.get("ui_amount", 0.0) or 0.0)
 
     async def get_token_balance(self, pubkey_str: str, token_mint: str) -> dict:
         """Fetch SPL token balance (uiAmount, rawAmount, decimals)."""
@@ -134,7 +146,7 @@ class SolanaLiveTrader:
         return None
 
     async def _send_and_confirm(self, signed_tx_b64: str) -> str | None:
-        """Broadcast signed transaction to Solana RPC and return signature."""
+        """Broadcast signed transaction to Solana RPC and return signature (with multi-RPC failover)."""
         session = await self._get_session()
         payload = {
             "jsonrpc": "2.0",
@@ -145,49 +157,80 @@ class SolanaLiveTrader:
                 {"encoding": "base64", "skipPreflight": False, "preflightCommitment": "processed"}
             ]
         }
-        try:
-            async with session.post(self.rpc_url, json=payload, timeout=aiohttp.ClientTimeout(total=20)) as resp:
-                data = await resp.json()
-                if "error" in data:
-                    err_msg = data["error"].get("message", str(data["error"]))
-                    logger.error("RPC sendTransaction error: %s", err_msg)
-                    return None
-                sig = data.get("result")
-                return sig
-        except Exception as e:
-            logger.error("Failed to send transaction: %s", e)
-            return None
+        for endpoint in self.rpc_urls:
+            try:
+                async with session.post(endpoint, json=payload, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+                    data = await resp.json()
+                    if "error" in data:
+                        err_msg = data["error"].get("message", str(data["error"]))
+                        logger.warning("RPC %s sendTransaction error: %s", endpoint[:30], err_msg)
+                        continue
+                    sig = data.get("result")
+                    if sig:
+                        return sig
+            except Exception as e:
+                logger.warning("Failed to send transaction to %s: %s", endpoint[:30], e)
+        return None
 
     # ──────────────────────────────────────────────
-    #  Live Buy & Sell Commands
+    #  Live Buy & Sell Commands (Dual-Currency: USDC + SOL)
     # ──────────────────────────────────────────────
 
-    async def buy_token_with_sol(self, private_key_b58: str, token_mint: str,
-                                 sol_amount: float, slippage_bps: int = 300) -> dict:
+    async def buy_token(self, private_key_b58: str, token_mint: str,
+                        amount_usd: float, slippage_bps: int = 300, sol_price: float = 117.0) -> dict:
         """
-        Execute real live buy: swap SOL -> TOKEN via Jupiter.
-        Returns execution result dictionary with transaction signature.
+        Universal Live Buy:
+        Supports BOTH USDC and SOL seamlessly:
+        - If wallet holds USDC (>= $5) and enough SOL for gas (>= 0.003 SOL): swaps USDC -> TOKEN via Jupiter!
+        - If wallet holds SOL: swaps SOL -> TOKEN via Jupiter!
         """
         try:
             keypair = Keypair.from_base58_string(private_key_b58)
             user_pub = str(keypair.pubkey())
 
-            # Check SOL balance
-            balance = await self.get_sol_balance(user_pub)
-            if balance < sol_amount + 0.005:  # Keep 0.005 SOL for network fees
+            sol_bal = await self.get_sol_balance(user_pub)
+            usdc_bal = await self.get_usdc_balance(user_pub)
+
+            # Gas Check: Solana strictly requires native SOL to pay validator gas fees
+            if sol_bal < 0.002:
                 return {
                     "success": False,
-                    "error": f"Insufficient SOL: Wallet has {balance:.4f} SOL, needs {sol_amount + 0.005:.4f} SOL (trade + fees)"
+                    "error": (
+                        f"Wallet has {sol_bal:.6f} SOL and {usdc_bal:.2f} USDC. "
+                        f"On Solana, all swaps (even USDC swaps) require native SOL for network gas fees. "
+                        f"Please keep at least 0.02 - 0.03 SOL (~$2 - $3) in the wallet for transaction fees."
+                    )
                 }
 
-            lamports = int(sol_amount * 1e9)
-            logger.info("Executing LIVE BUY: Swapping %.4f SOL -> %s for wallet %s...",
-                        sol_amount, token_mint[:10], user_pub[:8])
+            # Decide asset
+            use_usdc = usdc_bal >= amount_usd and usdc_bal >= 5.0
+            if use_usdc:
+                input_mint = USDC_MINT
+                input_amount = min(amount_usd, usdc_bal)
+                raw_amount = int(round(input_amount * 1e6))
+                curr_name = "USDC"
+                logger.info("Executing LIVE USDC BUY: Swapping $%.2f USDC -> %s for wallet %s...",
+                            input_amount, token_mint[:10], user_pub[:8])
+            else:
+                input_mint = SOL_MINT
+                sol_to_spend = round(amount_usd / sol_price, 4) if sol_price > 0 else 0.05
+                max_spendable_sol = max(0.0, sol_bal - 0.005)
+                sol_to_spend = max(0.015, min(sol_to_spend, max_spendable_sol, 0.20))
+                if sol_bal < sol_to_spend + 0.005:
+                    return {
+                        "success": False,
+                        "error": f"Insufficient SOL: Wallet has {sol_bal:.4f} SOL (and {usdc_bal:.2f} USDC), needs {sol_to_spend + 0.005:.4f} SOL (trade + fees)"
+                    }
+                input_amount = sol_to_spend
+                raw_amount = int(round(sol_to_spend * 1e9))
+                curr_name = "SOL"
+                logger.info("Executing LIVE SOL BUY: Swapping %.4f SOL -> %s for wallet %s...",
+                            sol_to_spend, token_mint[:10], user_pub[:8])
 
             # Step 1: Quote
-            quote = await self._get_quote(SOL_MINT, token_mint, lamports, slippage_bps)
+            quote = await self._get_quote(input_mint, token_mint, raw_amount, slippage_bps)
             if not quote:
-                return {"success": False, "error": "No liquidity / quote route available on Jupiter"}
+                return {"success": False, "error": f"No liquidity / quote route available on Jupiter from {curr_name}"}
 
             out_amount = quote.get("outAmount", 0)
 
@@ -208,20 +251,25 @@ class SolanaLiveTrader:
                 return {"success": False, "error": "Transaction rejected by Solana network"}
 
             solscan_url = f"https://solscan.io/tx/{sig}"
-            logger.info("✅ LIVE BUY SUCCESSFUL! Tx: %s", solscan_url)
+            logger.info("✅ LIVE BUY SUCCESSFUL via %s! Tx: %s", curr_name, solscan_url)
 
             return {
                 "success": True,
                 "signature": sig,
                 "solscan_url": solscan_url,
-                "input_sol": sol_amount,
+                "currency_used": curr_name,
+                "input_amount": input_amount,
                 "estimated_tokens": out_amount,
                 "wallet": user_pub
             }
-
         except Exception as e:
             logger.error("Live buy failed: %s", e, exc_info=True)
             return {"success": False, "error": str(e)}
+
+    async def buy_token_with_sol(self, private_key_b58: str, token_mint: str,
+                                 sol_amount: float, slippage_bps: int = 300) -> dict:
+        """Alias for backward compatibility."""
+        return await self.buy_token(private_key_b58, token_mint, amount_usd=sol_amount * 117.0, slippage_bps=slippage_bps)
 
     async def sell_token_for_sol(self, private_key_b58: str, token_mint: str,
                                  sell_ratio: float = 1.0, slippage_bps: int = 350) -> dict:
