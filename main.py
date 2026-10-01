@@ -86,7 +86,7 @@ async def auto_trade_loop(auto_trader: AutoTrader, notify_fn):
 
 from aiohttp import web
 
-async def start_health_server(port: int, db: Database, market_data: MarketData):
+async def start_health_server(port: int, db: Database, market_data: MarketData, auto_trader: AutoTrader = None):
     """Lightweight HTTP server for cloud health checks (Render, Koyeb, etc.)."""
     async def handle_ping(request):
         try:
@@ -126,7 +126,7 @@ async def start_health_server(port: int, db: Database, market_data: MarketData):
                 })
 
             wallets = await db.get_managed_wallets()
-            return web.json_response({
+            resp = {
                 "status": "online",
                 "app": "FOMO Copy Trading Bot",
                 "version": "2.5-multi-account",
@@ -138,7 +138,14 @@ async def start_health_server(port: int, db: Database, market_data: MarketData):
                 "wins": portfolio["winning_trades"] if portfolio else 0,
                 "open_trades_count": len(open_trades),
                 "open_positions": positions_data
-            })
+            }
+            if auto_trader:
+                resp["auto_trader"] = {
+                    "scans_completed": auto_trader._scan_count,
+                    "elite_traders_tracked": len(auto_trader._elite_traders),
+                    "tokens_evaluated": len(auto_trader._traded_tokens)
+                }
+            return web.json_response(resp)
         except Exception as e:
             return web.json_response({"status": "online", "error": str(e)})
 
@@ -365,7 +372,7 @@ async def main():
 
     port = int(os.getenv("PORT", "0"))
     if port > 0:
-        tasks.append(asyncio.create_task(start_health_server(port, db, market_data), name="health_server"))
+        tasks.append(asyncio.create_task(start_health_server(port, db, market_data, auto_trader), name="health_server"))
 
     logger.info("Starting Telegram bot + Auto Trader...")
     logger.info("The bot will now AUTOMATICALLY find and copy elite traders!")
