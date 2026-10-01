@@ -10,11 +10,13 @@ class MarketData:
 
     async def _get_session(self):
         if self.session is None or self.session.closed:
+            connector = aiohttp.TCPConnector(resolver=aiohttp.ThreadedResolver(), ssl=True)
             headers = {
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
-                "Accept": "application/json"
+                "Accept": "application/json",
+                "Accept-Encoding": "gzip, deflate"
             }
-            self.session = aiohttp.ClientSession(headers=headers)
+            self.session = aiohttp.ClientSession(connector=connector, headers=headers)
         return self.session
 
     async def get_token_price(self, token_address: str, chain: str = "solana") -> dict | None:

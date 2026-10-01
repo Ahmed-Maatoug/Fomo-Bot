@@ -3,6 +3,7 @@ FOMO Copy Trading Bot — Solana Live DEX Execution Engine
 Executes real on-chain swaps via Jupiter Aggregator API v1 with automatic slippage and signing.
 """
 
+import os
 import asyncio
 import base64
 import logging
@@ -25,22 +26,52 @@ SOL_MINT = "So11111111111111111111111111111111111111112"
 USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
 DEFAULT_RPCS = [
     "https://api.mainnet-beta.solana.com",
-    "https://solana-rpc.publicnode.com"
+    "https://api.mainnet.solana.com",
 ]
+
+
+def get_associated_token_address(wallet_address: str, token_mint: str) -> str:
+    """Derive Associated Token Account (ATA) address using solders."""
+    try:
+        wallet_pubkey = Pubkey.from_string(wallet_address.strip())
+        mint_pubkey = Pubkey.from_string(token_mint.strip())
+        spl_token_program = Pubkey.from_string("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA")
+        ata_program = Pubkey.from_string("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL")
+        seeds = [bytes(wallet_pubkey), bytes(spl_token_program), bytes(mint_pubkey)]
+        ata, _ = Pubkey.find_program_address(seeds, ata_program)
+        return str(ata)
+    except Exception as e:
+        logger.debug("Could not derive ATA for %s / %s: %s", wallet_address[:8], token_mint[:8], e)
+        return ""
 
 
 class SolanaLiveTrader:
     """Handles real on-chain Solana swaps for copy-trading using Jupiter Aggregator."""
 
     def __init__(self, rpc_url: str = None):
-        self.rpc_urls = [rpc_url] if rpc_url else list(DEFAULT_RPCS)
+        custom_rpc = os.getenv("SOLANA_RPC_URL", "").strip()
+        rpc_list = []
+        if rpc_url:
+            rpc_list.append(rpc_url)
+        if custom_rpc and custom_rpc not in rpc_list:
+            rpc_list.append(custom_rpc)
+        for r in DEFAULT_RPCS:
+            if r not in rpc_list:
+                rpc_list.append(r)
+        self.rpc_urls = rpc_list
         self.rpc_url = self.rpc_urls[0]
         self._session = None
 
     async def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
+            connector = aiohttp.TCPConnector(resolver=aiohttp.ThreadedResolver(), ssl=True)
             self._session = aiohttp.ClientSession(
-                headers={"Accept": "application/json", "User-Agent": "FOMO-Live-Bot/1.0"}
+                connector=connector,
+                headers={
+                    "Accept": "application/json",
+                    "Accept-Encoding": "gzip, deflate",
+                    "User-Agent": "FOMO-Live-Bot/1.0"
+                }
             )
         return self._session
 
@@ -66,8 +97,12 @@ class SolanaLiveTrader:
                 async with session.post(endpoint, json=payload, timeout=aiohttp.ClientTimeout(total=8)) as resp:
                     if resp.status == 200:
                         data = await resp.json()
-                        lamports = data.get("result", {}).get("value", 0)
-                        return lamports / 1e9
+                        result = data.get("result")
+                        if isinstance(result, dict):
+                            lamports = result.get("value", 0) or 0
+                            return float(lamports) / 1e9
+                        elif isinstance(result, (int, float)):
+                            return float(result) / 1e9
             except Exception as e:
                 logger.warning("RPC %s get_sol_balance error for %s: %s", endpoint[:30], pubkey_str[:12], e)
         return 0.0
@@ -78,9 +113,36 @@ class SolanaLiveTrader:
         return float(tok.get("ui_amount", 0.0) or 0.0)
 
     async def get_token_balance(self, pubkey_str: str, token_mint: str) -> dict:
-        """Fetch SPL token balance (uiAmount, rawAmount, decimals)."""
+        """Fetch SPL token balance (uiAmount, rawAmount, decimals) with ATA lookup & multi-RPC failover."""
         session = await self._get_session()
-        payload = {
+
+        # Step 1: Direct ATA balance lookup (fastest, lightest, avoids indexer limits)
+        ata = get_associated_token_address(pubkey_str, token_mint)
+        if ata:
+            payload_ata = {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "getTokenAccountBalance",
+                "params": [ata]
+            }
+            for endpoint in self.rpc_urls:
+                try:
+                    async with session.post(endpoint, json=payload_ata, timeout=aiohttp.ClientTimeout(total=8)) as resp:
+                        if resp.status == 200:
+                            data = await resp.json()
+                            result = data.get("result")
+                            if isinstance(result, dict) and "value" in result:
+                                val = result["value"]
+                                return {
+                                    "ui_amount": float(val.get("uiAmount", 0.0) or 0.0),
+                                    "raw_amount": int(val.get("amount", 0) or 0),
+                                    "decimals": int(val.get("decimals", 0) or 0)
+                                }
+                except Exception as e:
+                    logger.debug("RPC %s getTokenAccountBalance error: %s", endpoint[:30], e)
+
+        # Step 2: Fallback to getTokenAccountsByOwner across RPCs
+        payload_owner = {
             "jsonrpc": "2.0",
             "id": 1,
             "method": "getTokenAccountsByOwner",
@@ -90,22 +152,26 @@ class SolanaLiveTrader:
                 {"encoding": "jsonParsed"}
             ]
         }
-        try:
-            async with session.post(self.rpc_url, json=payload, timeout=aiohttp.ClientTimeout(total=10)) as resp:
-                data = await resp.json()
-                accounts = data.get("result", {}).get("value", [])
-                if not accounts:
-                    return {"ui_amount": 0.0, "raw_amount": 0, "decimals": 0}
-                info = accounts[0]["account"]["data"]["parsed"]["info"]
-                amount_info = info.get("tokenAmount", {})
-                return {
-                    "ui_amount": float(amount_info.get("uiAmount", 0) or 0),
-                    "raw_amount": int(amount_info.get("amount", 0) or 0),
-                    "decimals": int(amount_info.get("decimals", 0) or 0)
-                }
-        except Exception as e:
-            logger.error("Failed to get token balance for %s (%s): %s", pubkey_str[:12], token_mint[:10], e)
-            return {"ui_amount": 0.0, "raw_amount": 0, "decimals": 0}
+        for endpoint in self.rpc_urls:
+            try:
+                async with session.post(endpoint, json=payload_owner, timeout=aiohttp.ClientTimeout(total=8)) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        result = data.get("result")
+                        if isinstance(result, dict):
+                            accounts = result.get("value", [])
+                            if accounts:
+                                info = accounts[0]["account"]["data"]["parsed"]["info"]
+                                amount_info = info.get("tokenAmount", {})
+                                return {
+                                    "ui_amount": float(amount_info.get("uiAmount", 0.0) or 0.0),
+                                    "raw_amount": int(amount_info.get("amount", 0) or 0),
+                                    "decimals": int(amount_info.get("decimals", 0) or 0)
+                                }
+            except Exception as e:
+                logger.warning("RPC %s getTokenAccountsByOwner error: %s", endpoint[:30], e)
+
+        return {"ui_amount": 0.0, "raw_amount": 0, "decimals": 0}
 
     # ──────────────────────────────────────────────
     #  Jupiter Swaps
@@ -154,7 +220,12 @@ class SolanaLiveTrader:
             "method": "sendTransaction",
             "params": [
                 signed_tx_b64,
-                {"encoding": "base64", "skipPreflight": False, "preflightCommitment": "processed"}
+                {
+                    "encoding": "base64",
+                    "skipPreflight": True,
+                    "preflightCommitment": "processed",
+                    "maxRetries": 3
+                }
             ]
         }
         for endpoint in self.rpc_urls:
@@ -181,7 +252,7 @@ class SolanaLiveTrader:
         """
         Universal Live Buy:
         Supports BOTH USDC and SOL seamlessly:
-        - If wallet holds USDC (>= $5) and enough SOL for gas (>= 0.003 SOL): swaps USDC -> TOKEN via Jupiter!
+        - If wallet holds USDC (>= $2.0) and SOL for gas: swaps USDC -> TOKEN via Jupiter!
         - If wallet holds SOL: swaps SOL -> TOKEN via Jupiter!
         """
         try:
@@ -192,21 +263,21 @@ class SolanaLiveTrader:
             usdc_bal = await self.get_usdc_balance(user_pub)
 
             # Gas Check: Solana strictly requires native SOL to pay validator gas fees
-            if sol_bal < 0.002:
+            if sol_bal < 0.0015:
                 return {
                     "success": False,
                     "error": (
-                        f"Wallet has {sol_bal:.6f} SOL and {usdc_bal:.2f} USDC. "
-                        f"On Solana, all swaps (even USDC swaps) require native SOL for network gas fees. "
-                        f"Please keep at least 0.02 - 0.03 SOL (~$2 - $3) in the wallet for transaction fees."
+                        f"Wallet has {sol_bal:.6f} SOL and ${usdc_bal:.2f} USDC. "
+                        f"On Solana, all swaps require a tiny amount of native SOL for network gas fees. "
+                        f"Please keep at least 0.005 SOL (~$0.60) in the wallet for transaction fees."
                     )
                 }
 
-            # Decide asset
-            use_usdc = usdc_bal >= amount_usd and usdc_bal >= 5.0
+            # Decide asset: prioritize USDC if wallet has USDC (>= $2.0), or if SOL balance is too low for trade
+            use_usdc = (usdc_bal >= 2.0) and (usdc_bal >= amount_usd or sol_bal < 0.02)
             if use_usdc:
                 input_mint = USDC_MINT
-                input_amount = min(amount_usd, usdc_bal)
+                input_amount = min(max(amount_usd, 2.0), usdc_bal)
                 raw_amount = int(round(input_amount * 1e6))
                 curr_name = "USDC"
                 logger.info("Executing LIVE USDC BUY: Swapping $%.2f USDC -> %s for wallet %s...",
@@ -214,12 +285,15 @@ class SolanaLiveTrader:
             else:
                 input_mint = SOL_MINT
                 sol_to_spend = round(amount_usd / sol_price, 4) if sol_price > 0 else 0.05
-                max_spendable_sol = max(0.0, sol_bal - 0.005)
+                max_spendable_sol = max(0.0, sol_bal - 0.003)
                 sol_to_spend = max(0.015, min(sol_to_spend, max_spendable_sol, 0.20))
-                if sol_bal < sol_to_spend + 0.005:
+                if sol_bal < sol_to_spend + 0.003:
                     return {
                         "success": False,
-                        "error": f"Insufficient SOL: Wallet has {sol_bal:.4f} SOL (and {usdc_bal:.2f} USDC), needs {sol_to_spend + 0.005:.4f} SOL (trade + fees)"
+                        "error": (
+                            f"Insufficient balance: Wallet has {sol_bal:.4f} SOL and ${usdc_bal:.2f} USDC. "
+                            f"Needs at least ${amount_usd:.2f} USDC or {sol_to_spend + 0.003:.4f} SOL for this trade."
+                        )
                     }
                 input_amount = sol_to_spend
                 raw_amount = int(round(sol_to_spend * 1e9))
@@ -366,7 +440,7 @@ class SolanaLiveTrader:
 
             lamports = int(round(sol_to_send * 1e9))
 
-            # Fetch recent blockhash from RPC
+            # Fetch recent blockhash from RPC with failover
             session = await self._get_session()
             payload = {
                 "jsonrpc": "2.0",
@@ -374,11 +448,20 @@ class SolanaLiveTrader:
                 "method": "getLatestBlockhash",
                 "params": [{"commitment": "confirmed"}]
             }
-            async with session.post(self.rpc_url, json=payload, timeout=aiohttp.ClientTimeout(total=10)) as resp:
-                data = await resp.json()
-                blockhash_str = data.get("result", {}).get("value", {}).get("blockhash")
-                if not blockhash_str:
-                    return {"success": False, "error": "Failed to get recent blockhash from Solana network"}
+            blockhash_str = None
+            for endpoint in self.rpc_urls:
+                try:
+                    async with session.post(endpoint, json=payload, timeout=aiohttp.ClientTimeout(total=8)) as resp:
+                        if resp.status == 200:
+                            data = await resp.json()
+                            blockhash_str = data.get("result", {}).get("value", {}).get("blockhash")
+                            if blockhash_str:
+                                break
+                except Exception as e:
+                    logger.warning("RPC %s getLatestBlockhash error: %s", endpoint[:30], e)
+
+            if not blockhash_str:
+                return {"success": False, "error": "Failed to get recent blockhash from Solana network"}
 
             ix = transfer(TransferParams(from_pubkey=user_pub, to_pubkey=dest_pub, lamports=lamports))
             msg = MessageV0.try_compile(

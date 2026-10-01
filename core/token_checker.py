@@ -33,7 +33,8 @@ class TokenChecker:
         # 2. Check RugCheck for Solana or GoPlus for EVM
         try:
             headers = {"Accept-Encoding": "gzip, deflate", "User-Agent": "Mozilla/5.0"}
-            async with aiohttp.ClientSession(headers=headers) as session:
+            connector = aiohttp.TCPConnector(resolver=aiohttp.ThreadedResolver(), ssl=True)
+            async with aiohttp.ClientSession(connector=connector, headers=headers) as session:
                 if chain == "solana":
                     # RugCheck API - the premier Solana anti-rug scanner
                     rc_url = f"https://api.rugcheck.xyz/v1/tokens/{token_address}/report/summary"
