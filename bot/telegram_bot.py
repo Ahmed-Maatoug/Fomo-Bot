@@ -355,6 +355,17 @@ class TelegramControlBot:
                 pnl = stats["realized_pnl_usd"]
                 pnl_sign = "+" if pnl >= 0 else ""
                 allocated = wallet.get("allocated_capital", 100.0)
+
+                # If no trades completed yet, accurately sync initial capital to real on-chain balance
+                if stats["total_trades"] == 0 and usdc_bal > 0:
+                    current_funds = round(usdc_bal + sol_usd, 2)
+                    if abs(current_funds - allocated) > 0.5:
+                        allocated = current_funds
+                        try:
+                            await self.db.update_wallet_capital(wallet["id"], allocated)
+                        except Exception:
+                            pass
+
                 pnl_pct = (pnl / allocated * 100) if allocated > 0 else 0.0
 
                 short_addr = f"{wallet['address'][:6]}...{wallet['address'][-4:]}" if len(wallet['address']) > 12 else wallet['address']

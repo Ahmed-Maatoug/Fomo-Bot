@@ -296,6 +296,8 @@ async def main():
                     async with db._connect() as conn:
                         await conn.execute("UPDATE managed_wallets SET owner_name = 'Kevin' WHERE id = ?", (matched[0]["id"],))
                         await conn.commit()
+                if total_usd_val > matched[0].get("allocated_capital", 0):
+                    await db.update_wallet_capital(matched[0]["id"], total_usd_val)
                 if live_active and matched[0].get("trading_mode") != "LIVE":
                     await db.set_wallet_mode(matched[0]["id"], "LIVE")
         except Exception as e:

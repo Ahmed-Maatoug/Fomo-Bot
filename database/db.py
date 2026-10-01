@@ -824,6 +824,17 @@ class Database:
             await conn.commit()
             return cursor.lastrowid
 
+    async def update_wallet_capital(self, wallet_id: int, new_capital: float) -> bool:
+        """Update allocated capital for a managed wallet."""
+        async with self._connect() as conn:
+            await self._setup_conn(conn)
+            cursor = await conn.execute(
+                "UPDATE managed_wallets SET allocated_capital = ? WHERE id = ?",
+                (new_capital, wallet_id)
+            )
+            await conn.commit()
+            return cursor.rowcount > 0
+
     async def get_managed_wallets(self) -> list[dict]:
         """Get all registered managed wallets."""
         async with self._connect() as conn:
