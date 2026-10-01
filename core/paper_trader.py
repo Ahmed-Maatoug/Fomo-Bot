@@ -165,6 +165,62 @@ class PaperTrader:
 
         for trade in open_trades:
             try:
+                trade_id = trade["id"]
+
+                # ── Live On-Chain Sync Check ──────────
+                # If in LIVE mode and the token was already sold manually in Phantom/Jupiter,
+                # immediately detect that balance is 0, clear it from DB, and sync USDC balance.
+                if (settings.TRADING_MODE == "LIVE" and
+                    trade.get("chain", "").lower() == "solana" and
+                    self.solana_trader and
+                    settings.SOLANA_WALLET_ADDRESS):
+                    try:
+                        tok_bal = await self.solana_trader.get_token_balance(
+                            settings.SOLANA_WALLET_ADDRESS, trade["token_address"]
+                        )
+                        raw_bal = tok_bal.get("raw_amount", 0)
+                        if raw_bal <= 0:
+                            logger.info("SYNC: Token %s no longer in wallet (closed manually). Syncing position.", trade["token_symbol"])
+                            cur_p = trade["entry_price"]
+                            try:
+                                pinfo = await self.market_data.get_token_price(trade["token_address"], trade["chain"])
+                                if pinfo and pinfo.get("price_usd", 0) > 0:
+                                    cur_p = pinfo["price_usd"]
+                            except Exception:
+                                pass
+                            p_pnl_pct = ((cur_p - trade["entry_price"]) / trade["entry_price"] * 100) if trade["entry_price"] > 0 else 0.0
+                            p_pnl_usd = trade["position_size_usd"] * (p_pnl_pct / 100)
+                            await self.db.close_paper_trade(trade_id, cur_p, p_pnl_usd, p_pnl_pct, "CLOSED_MANUAL")
+                            self._highest_prices.pop(trade_id, None)
+
+                            # Resync portfolio balance with live on-chain USDC
+                            usdc_live = await self.solana_trader.get_usdc_balance(settings.SOLANA_WALLET_ADDRESS)
+                            if usdc_live > 0:
+                                port = await self.db.get_portfolio()
+                                if port:
+                                    await self.db.update_portfolio(
+                                        current_balance=usdc_live,
+                                        total_trades=port["total_trades"] + 1,
+                                        winning_trades=port["winning_trades"] + (1 if p_pnl_usd > 0 else 0),
+                                        total_pnl_usd=port["total_pnl_usd"] + p_pnl_usd,
+                                        total_pnl_pct=((usdc_live - port["initial_balance"]) / port["initial_balance"] * 100) if port["initial_balance"] > 0 else 0
+                                    )
+                            closed_positions.append({
+                                "trade_id": trade_id,
+                                "token_symbol": trade["token_symbol"],
+                                "token_address": trade["token_address"],
+                                "entry_price": trade["entry_price"],
+                                "exit_price": cur_p,
+                                "pnl_usd": p_pnl_usd,
+                                "pnl_pct": p_pnl_pct,
+                                "status": "CLOSED_MANUAL",
+                                "position_size": trade["position_size_usd"],
+                                "trader_name": trade.get("display_name", "Unknown"),
+                            })
+                            continue
+                    except Exception as se:
+                        logger.debug("Live sync check error for %s: %s", trade.get("token_symbol"), se)
+
                 # Fetch current price
                 price_data = await self.market_data.get_token_price(
                     trade["token_address"], trade["chain"]
@@ -177,7 +233,6 @@ class PaperTrader:
                 current_price = price_data["price_usd"]
                 entry_price = trade["entry_price"]
                 position_size = trade["position_size_usd"]
-                trade_id = trade["id"]
 
                 # Calculate current unrealized PnL
                 price_change_pct = ((current_price - entry_price) / entry_price) * 100
@@ -395,8 +450,16 @@ class PaperTrader:
                 if sell_res.get("success"):
                     exit_tx = sell_res.get("signature")
                     logger.info("⚡ LIVE FULL EXIT CONFIRMED on Solscan: %s", sell_res.get("solscan_url"))
+                else:
+                    err_msg = sell_res.get("error", "Unknown error")
+                    if "Zero token balance" in err_msg:
+                        logger.info("Live sell: token already zero in wallet for %s. Closing record.", trade["token_symbol"])
+                    else:
+                        logger.error("Live exit swap failed on Jupiter for %s: %s. Retrying next pulse.", trade["token_symbol"], err_msg)
+                        return None
             except Exception as e:
                 logger.error("Live exit sell error: %s", e)
+                return None
 
         await self.db.close_paper_trade(trade_id, exit_price, pnl_usd, pnl_pct, status, exit_tx_hash=exit_tx)
 
