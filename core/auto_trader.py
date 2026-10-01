@@ -30,7 +30,17 @@ FOMO_WS = "wss://api.fomoapi.io/ws/alerts"
 # Free demo key from fomoapi.io homepage — get your own at fomoapi.io/dashboard
 FOMO_API_KEY = getattr(settings, "FOMO_API_KEY", "") or "fapi_94b6ee2400a462a2304dacdb14b256af4e5cac8502533b11e7304bcccde3eb1f"
 
-LEADERBOARD_WINDOWS = ["24h", "7d", "30d"]
+LEADERBOARD_WINDOWS = ["all", "30d", "7d", "24h"]
+
+# Permanent VIP whale handles from fomo.family 'ALL' leaderboard
+VIP_WHALES = [
+    {"handle": "unipcs", "display_name": "unipcs", "pnl": 10600000, "trades": 350, "followers": 2500},
+    {"handle": "pointfarmcap", "display_name": "pointfarmcap", "pnl": 7100000, "trades": 250, "followers": 1800},
+    {"handle": "The__Solstice", "display_name": "The__Solstice", "pnl": 5100000, "trades": 200, "followers": 1400},
+    {"handle": "RareDualJay", "display_name": "RareDualJay", "pnl": 3400000, "trades": 180, "followers": 900},
+    {"handle": "pricedin", "display_name": "pricedin", "pnl": 2800000, "trades": 160, "followers": 850},
+    {"handle": "RunningClam", "display_name": "RunningClam", "pnl": 2200000, "trades": 140, "followers": 700},
+]
 
 
 class AutoTrader:
@@ -133,6 +143,23 @@ class AutoTrader:
             except Exception as e:
                 logger.error("Leaderboard %s error: %s", window, e)
 
+        # Guarantee VIP whales from all-time leaderboard are always tracked
+        for vip in VIP_WHALES:
+            h = vip["handle"]
+            if h not in all_traders:
+                all_traders[h] = {
+                    "handle": h,
+                    "display_name": vip["display_name"],
+                    "pnl": vip["pnl"],
+                    "volume": vip["pnl"] * 2,
+                    "trades": vip["trades"],
+                    "followers": vip["followers"],
+                    "window": "all",
+                    "sol_wallet": "",
+                    "evm_wallet": "",
+                    "avatar": "",
+                }
+
         self._elite_traders = all_traders
         self._last_leaderboard_refresh = datetime.now(timezone.utc)
 
@@ -182,25 +209,28 @@ class AutoTrader:
                 logger.warning("No elite traders found on FOMO leaderboard")
                 return actions
 
-            # Check recent trades from top traders
+            # Sort traders: prioritize VIP whales first, then highest PnL
+            vip_handles = {v["handle"] for v in VIP_WHALES}
             sorted_traders = sorted(
-                self._elite_traders.values(), key=lambda t: t["pnl"], reverse=True
+                self._elite_traders.values(),
+                key=lambda t: (1 if t.get("handle") in vip_handles else 0, float(t.get("pnl", 0) or 0)),
+                reverse=True
             )
 
             new_buys = []
             if self._elite_traders:
-                # Check recent trades from top traders
-                sorted_traders = sorted(
-                    self._elite_traders.values(), key=lambda t: t["pnl"], reverse=True
-                )
-
-                for trader in sorted_traders[:15]:  # Check top 15 per scan
+                # Scan top 10 traders (VIPs first), pulling both recent trades and active positions
+                for trader in sorted_traders[:10]:
                     try:
                         buys = await self._fetch_trader_trades(trader)
                         new_buys.extend(buys)
+                        await asyncio.sleep(0.5)
+
+                        positions = await self._fetch_trader_positions(trader)
+                        new_buys.extend(positions)
+                        await asyncio.sleep(0.5)
                     except Exception as e:
-                        logger.error("Error fetching trades for @%s: %s", trader["handle"], e)
-                    await asyncio.sleep(0.3)
+                        logger.error("Error fetching data for @%s: %s", trader["handle"], e)
 
             # Dual Discovery Engine:
             # If FOMO API yielded no Solana buys (e.g. rate limits or traders on other chains),
@@ -219,7 +249,7 @@ class AutoTrader:
             # Copy the best ones
             for buy in new_buys:
                 token_addr = buy["token_address"]
-                if token_addr in held_tokens or token_addr in self._traded_tokens:
+                if token_addr in held_tokens:
                     continue
 
                 result = await self._copy_trade(buy, portfolio)
@@ -323,7 +353,7 @@ class AutoTrader:
                         try:
                             trade_time = datetime.fromisoformat(str(created_at).replace('Z', '+00:00'))
                             age = (datetime.now(timezone.utc) - trade_time).total_seconds()
-                            if age > 7200:
+                            if age > 86400:  # Allow trades from the last 24h
                                 continue
                         except Exception:
                             pass
@@ -350,6 +380,74 @@ class AutoTrader:
 
         except Exception as e:
             logger.error("Fetch trades @%s: %s", handle, e)
+
+        return new_buys
+
+    async def _fetch_trader_positions(self, trader: dict) -> list[dict]:
+        """Fetch active open positions for an elite trader from FOMO Family."""
+        new_buys = []
+        handle = trader["handle"]
+
+        try:
+            session = await self._get_session()
+            url = f"{FOMO_API}/v2/users/{handle}/positions"
+
+            async with session.get(url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                if resp.status != 200:
+                    return []
+
+                data = await resp.json()
+                trades = data.get("trades", [])
+                if not isinstance(trades, list):
+                    return []
+
+                for pos in trades:
+                    trade_id = pos.get("tradeId", "")
+                    status = pos.get("status", "")
+                    token_info = pos.get("token", {})
+                    token_addr = token_info.get("address", "")
+                    token_symbol = token_info.get("symbol", "")
+                    chain = pos.get("chain", "solana")
+
+                    if not token_addr:
+                        continue
+                    if status != "open":
+                        continue
+
+                    # In LIVE mode, lock to Solana only
+                    if settings.TRADING_MODE == "LIVE" and (chain or "").lower() != "solana":
+                        continue
+
+                    # Don't copy deeply submerged positions
+                    unrealized_pnl = float(pos.get("unrealizedPnlUsd", 0) or 0)
+                    if unrealized_pnl < -1000:
+                        continue
+
+                    trade_key = f"pos:{handle}:{token_addr}:{trade_id}"
+                    if trade_key in self._known_trades:
+                        continue
+                    self._known_trades.add(trade_key)
+
+                    cost = float(pos.get("costBasisUsd", 0) or 0)
+
+                    new_buys.append({
+                        "token_address": token_addr,
+                        "token_symbol": token_symbol,
+                        "chain": chain if chain else "solana",
+                        "trader_handle": handle,
+                        "trader_pnl": trader.get("pnl", 10000),
+                        "trader_trades": trader.get("trades", 100),
+                        "trader_followers": trader.get("followers", 50),
+                        "trade_id": f"pos_{trade_id}",
+                        "amount_usd": cost,
+                    })
+
+                    logger.info(
+                        "WHALE POSITION: @%s holds %s ($%.2f, PnL: $%.2f)",
+                        handle, token_symbol or token_addr[:12], cost, unrealized_pnl
+                    )
+        except Exception as e:
+            logger.error("Fetch positions @%s: %s", handle, e)
 
         return new_buys
 
