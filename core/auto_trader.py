@@ -232,16 +232,11 @@ class AutoTrader:
                     except Exception as e:
                         logger.error("Error fetching data for @%s: %s", trader["handle"], e)
 
-            # Dual Discovery Engine:
-            # If FOMO API yielded no Solana buys (e.g. rate limits or traders on other chains),
-            # scan DexScreener's live top Solana tokens with high liquidity!
-            solana_buys = [b for b in new_buys if b.get("chain", "").lower() == "solana"]
-            if not solana_buys:
-                dex_buys = await self._scan_dexscreener_solana()
-                new_buys.extend(dex_buys)
+            # WHALE-ONLY MODE: Only copy trades from elite FOMO traders.
+            # No DexScreener or external discovery — 100% whale copy trading.
 
             if not new_buys:
-                logger.debug("Scan #%d: No new buys from elite traders or DEX scanner", self._scan_count)
+                logger.debug("Scan #%d: No new Solana buys from elite traders this cycle", self._scan_count)
                 return actions
 
             logger.info("Scan #%d: Found %d candidate buys to evaluate!", self._scan_count, len(new_buys))
@@ -554,6 +549,16 @@ class AutoTrader:
         """Execute a paper trade copying an elite trader's buy."""
         token_addr = buy["token_address"]
         chain = buy.get("chain", "solana")
+
+        # 0. Skip base currency mints (SOL, USDC, WSOL) — can't buy SOL with SOL
+        SKIP_MINTS = {
+            "So11111111111111111111111111111111111111112",   # Wrapped SOL
+            "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",  # USDC
+            "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",  # USDT
+        }
+        if token_addr in SKIP_MINTS:
+            logger.debug("SKIP %s: Base currency mint (SOL/USDC/USDT)", buy.get("token_symbol", token_addr[:12]))
+            return None
 
         # 1. Chain Filter (In LIVE mode, lock to Solana only to protect live wallet)
         if settings.TRADING_MODE == "LIVE" and chain.lower() != "solana":
