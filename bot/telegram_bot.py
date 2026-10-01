@@ -259,6 +259,7 @@ class TelegramControlBot:
             "/portfolio - Balance, PnL, win rate\n"
             "/recap - 24h Daily Performance Recap\n"
             "/positions - Open positions with live PnL\n"
+            "/close [trade_id] - Manually close an open position\n"
             "/trades - Recent trade history\n"
             "/pnl - Detailed profit/loss breakdown\n\n"
             "<b>Traders:</b>\n"
@@ -840,7 +841,71 @@ class TelegramControlBot:
 
         except Exception as e:
             logger.error("Test command error: %s", e, exc_info=True)
-            await update.message.reply_text(f"Error: {e}")
+    async def _cmd_close(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """
+        Manually close an open position at current market price.
+        Usage: /close [trade_id]
+        """
+        if not context.args:
+            open_trades = await self.db.get_open_trades()
+            if not open_trades:
+                await update.message.reply_text("No open trades to close.")
+                return
+            msg = "<b>Open Positions:</b>\n\n"
+            for t in open_trades:
+                cur_p = t["entry_price"]
+                try:
+                    pinfo = await self.market_data.get_token_price(t["token_address"], t["chain"])
+                    if pinfo and pinfo.get("price_usd", 0) > 0:
+                        cur_p = pinfo["price_usd"]
+                except Exception:
+                    pass
+                pnl_pct = ((cur_p - t["entry_price"]) / t["entry_price"] * 100) if t["entry_price"] > 0 else 0
+                pnl_sign = "+" if pnl_pct >= 0 else ""
+                live_tag = "⚡ LIVE" if t.get("is_live") else "📝 PAPER"
+                msg += f"• <b>Trade #{t['id']}</b> ({live_tag}): <b>{t['token_symbol']}</b>\n"
+                msg += f"  Size: ${t['position_size_usd']:.2f} | Entry: ${t['entry_price']:.6f}\n"
+                msg += f"  Current: ${cur_p:.6f} ({pnl_sign}{pnl_pct:.1f}%)\n\n"
+            msg += "To close a position, type: <code>/close [trade_id]</code>\nExample: <code>/close 1</code>"
+            await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
+            return
+
+        try:
+            trade_id = int(context.args[0].replace("#", "").strip())
+        except ValueError:
+            await update.message.reply_text("Invalid trade ID. Example: /close 1")
+            return
+
+        await update.message.reply_text(f"⏳ Closing trade #{trade_id} at current market price...")
+        try:
+            closed = await self.paper_trader.manual_close(trade_id)
+            if not closed:
+                await update.message.reply_text(f"Trade #{trade_id} not found or already closed.")
+                return
+
+            pnl_sign = "+" if closed["pnl_usd"] >= 0 else ""
+            solscan_line = ""
+            all_trades = await self.db.get_all_trades(limit=10)
+            target_t = next((t for t in all_trades if t["id"] == trade_id), None)
+            exit_tx = target_t.get("exit_tx_hash") if target_t else None
+            if exit_tx:
+                solscan_line = f"\n🔗 <b>Solscan:</b> <a href=\"https://solscan.io/tx/{exit_tx}\">View Exit Tx</a>\n"
+
+            msg = (
+                f"✅ <b>Trade #{trade_id} Closed!</b>\n"
+                f"========================\n\n"
+                f"Token: <b>{closed['token_symbol']}</b>\n"
+                f"Entry Price: ${closed['entry_price']:.10f}\n"
+                f"Exit Price: ${closed['exit_price']:.10f}\n"
+                f"Size: ${closed['position_size']:.2f}\n"
+                f"PnL: <b>{pnl_sign}${closed['pnl_usd']:.2f} ({pnl_sign}{closed['pnl_pct']:.2f}%)</b>\n"
+                f"{solscan_line}\n"
+                f"/portfolio - see updated balance"
+            )
+            await update.message.reply_text(msg, parse_mode=ParseMode.HTML, disable_web_page_preview=False)
+        except Exception as e:
+            logger.error("Error closing trade #%s: %s", trade_id, e, exc_info=True)
+            await update.message.reply_text(f"Error closing trade: {e}")
 
     async def _cmd_check(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """

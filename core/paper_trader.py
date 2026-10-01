@@ -494,3 +494,26 @@ class PaperTrader:
     async def get_open_positions_async(self) -> list[dict]:
         """Get all open positions."""
         return await self.db.get_open_trades()
+
+    async def manual_close(self, trade_id: int) -> dict | None:
+        """Manually close an open position immediately at market price."""
+        open_trades = await self.db.get_open_trades()
+        trade = next((t for t in open_trades if t["id"] == trade_id), None)
+        if not trade:
+            return None
+
+        # Fetch current price
+        cur_price = trade["entry_price"]
+        try:
+            pinfo = await self.market_data.get_token_price(trade["token_address"], trade["chain"])
+            if pinfo and pinfo.get("price_usd", 0) > 0:
+                cur_price = pinfo["price_usd"]
+        except Exception:
+            pass
+
+        entry = trade["entry_price"]
+        pnl_pct = ((cur_price - entry) / entry * 100) if entry > 0 else 0.0
+        pnl_usd = trade["position_size_usd"] * (pnl_pct / 100)
+
+        closed = await self._close_trade(trade, cur_price, pnl_usd, pnl_pct, "CLOSED_MANUAL")
+        return closed

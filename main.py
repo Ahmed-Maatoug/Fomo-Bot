@@ -329,6 +329,7 @@ async def main():
         ("trades", bot._cmd_trades),
         ("pnl", bot._cmd_pnl),
         ("positions", bot._cmd_positions),
+        ("close", bot._cmd_close),
         ("leaderboard", bot._cmd_leaderboard),
         ("test", bot._cmd_test),
         ("check", bot._cmd_check),
