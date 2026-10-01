@@ -170,7 +170,26 @@ class PaperTrader:
                 # ── Live On-Chain Sync Check ──────────
                 # If in LIVE mode and the token was already sold manually in Phantom/Jupiter,
                 # immediately detect that balance is 0, clear it from DB, and sync USDC balance.
+                # Note: Only check if trade is >= 25 seconds old (allows RPC indexer to cache the new buy)
+                opened_at_str = trade.get("opened_at")
+                trade_age = 999.0
+                if opened_at_str:
+                    try:
+                        if isinstance(opened_at_str, str):
+                            try:
+                                opened_at = datetime.fromisoformat(opened_at_str.replace('Z', '+00:00'))
+                            except ValueError:
+                                opened_at = datetime.strptime(opened_at_str, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+                        else:
+                            opened_at = opened_at_str
+                        if opened_at.tzinfo is None:
+                            opened_at = opened_at.replace(tzinfo=timezone.utc)
+                        trade_age = (now - opened_at).total_seconds()
+                    except Exception:
+                        pass
+
                 if (settings.TRADING_MODE == "LIVE" and
+                    trade_age >= 25.0 and
                     trade.get("chain", "").lower() == "solana" and
                     self.solana_trader and
                     settings.SOLANA_WALLET_ADDRESS):
