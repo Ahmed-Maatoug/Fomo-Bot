@@ -366,15 +366,25 @@ class TelegramControlBot:
 
                 # Fetch on-chain SOL & USDC balance if Solana wallet
                 on_chain_str = ""
-                sol_bal = 0.0
-                usdc_bal = 0.0
+                sol_bal = None
+                usdc_bal = None
                 sol_usd = 0.0
                 if wallet["chain"].lower() == "solana" and getattr(self, "solana_trader", None):
                     try:
-                        sol_bal = await self.solana_trader.get_sol_balance(wallet["address"]) or 0.0
-                        usdc_bal = await self.solana_trader.get_usdc_balance(wallet["address"]) or 0.0
-                        sol_usd = sol_bal * (await self._sol_price())
-                        on_chain_str = f"💰 <b>On-Chain Funds:</b> <b>{sol_bal:.4f} SOL</b> (~${sol_usd:,.2f}) | <b>${usdc_bal:.2f} USDC</b>\n"
+                        sol_bal = await self.solana_trader.get_sol_balance(wallet["address"])
+                        usdc_bal = await self.solana_trader.get_usdc_balance(wallet["address"])
+                        sol_usd = (sol_bal or 0.0) * (await self._sol_price())
+                        # A balance we could not READ must never render as "$0.00" — the RPC
+                        # gets throttled on shared hosts, and a confident zero is exactly how
+                        # an outage gets mistaken for an empty wallet.
+                        sol_txt = (f"<b>{sol_bal:.4f} SOL</b> (~${sol_usd:,.2f})"
+                                   if sol_bal is not None else "<i>unavailable</i>")
+                        usdc_txt = (f"<b>${usdc_bal:,.2f} USDC</b>"
+                                    if usdc_bal is not None else "<i>unavailable</i>")
+                        on_chain_str = "💰 <b>On-Chain Funds:</b> " + sol_txt + " | " + usdc_txt + "\n"
+                        if sol_bal is None or usdc_bal is None:
+                            on_chain_str += ("   <i>(an RPC call failed - this is a read "
+                                             "problem, not a missing balance)</i>\n")
                     except Exception:
                         pass
 
@@ -383,7 +393,7 @@ class TelegramControlBot:
                 allocated = wallet.get("allocated_capital", 100.0)
 
                 # If no trades completed yet, accurately sync initial capital to real on-chain balance
-                if stats["total_trades"] == 0 and usdc_bal > 0:
+                if stats["total_trades"] == 0 and usdc_bal:
                     current_funds = round(usdc_bal + sol_usd, 2)
                     if abs(current_funds - allocated) > 0.5:
                         allocated = current_funds
@@ -1261,7 +1271,7 @@ class TelegramControlBot:
             if w["chain"].lower() == "solana" and hasattr(self, "solana_trader") and self.solana_trader:
                 try:
                     sol_bal = await self.solana_trader.get_sol_balance(addr)
-                    usdc_bal = await self.solana_trader.get_usdc_balance(addr) or 0.0
+                    usdc_bal = await self.solana_trader.get_usdc_balance(addr) or 0.0  # display only
                     bal_str = f"\nOn-Chain: <b>{sol_bal:.4f} SOL</b> | <b>${usdc_bal:.2f} USDC</b>"
                 except Exception:
                     pass
@@ -1637,7 +1647,7 @@ class TelegramControlBot:
             return
 
         sol = await self.solana_trader.get_sol_balance(addr)
-        usdc = await self.solana_trader.get_usdc_balance(addr) or 0.0
+        usdc = await self.solana_trader.get_usdc_balance(addr)
         probe = "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263"
         gas = await self.solana_trader.gas_requirement_lamports(addr, probe)
         empties = await self.solana_trader.list_empty_token_accounts(addr)
@@ -1645,22 +1655,40 @@ class TelegramControlBot:
 
         ok = "✅" if gas.get("ok") else "❌"
         warn = (f"\n⚠️ {gas.get('reason')}\n" if not gas.get("ok") else "")
-        await update.message.reply_text(
-            "⛽ <b>GAS STATUS</b>\n━━━━━━━━━━━━━━━━━━━━━\n\n"
-            f"<b>SOL:</b> {sol if sol is not None else 0:.6f} (~${(sol or 0) * px:.2f})\n"
-            f"<b>USDC:</b> ${usdc:,.2f}\n\n"
-            f"<b>Spendable SOL:</b> {gas.get('spendable_lamports', 0) / 1e9:.6f}\n"
+        sol_line = (f"<b>SOL:</b> {sol:.6f} (~${sol * px:.2f})" if sol is not None
+                    else "<b>SOL:</b> <i>unavailable (RPC failed)</i>")
+        usdc_line = (f"<b>USDC:</b> ${usdc:,.2f}" if usdc is not None
+                     else "<b>USDC:</b> <i>unavailable (RPC failed)</i>")
+        # An unreadable balance is reported as unreadable. Rendering it as "$0.00"
+        # is how a throttled RPC gets mistaken for an empty wallet.
+        parts = [
+            "\u26fd <b>GAS STATUS</b>",
+            "\u2501" * 21,
+            "",
+            sol_line,
+            usdc_line,
+            "",
+            f"<b>Spendable SOL:</b> {gas.get('spendable_lamports', 0) / 1e9:.6f}",
             f"  <i>(on-chain minus the {gas.get('system_floor', 0) / 1e9:.6f} "
-            f"non-spendable rent floor)</i>\n"
-            f"<b>Needed for a new-token buy:</b> {gas.get('required_lamports', 0) / 1e9:.6f}\n"
-            f"  <i>(incl. {gas.get('ata_rent', 0) / 1e9:.6f} token-account rent)</i>\n\n"
-            f"{ok} <b>Can open new positions:</b> {'yes' if gas.get('ok') else 'NO'}\n"
-            + warn
-            + f"\n<b>Floor / target:</b> {settings.GAS_FLOOR_SOL} / {settings.GAS_TARGET_SOL} SOL\n"
+              f"non-spendable rent floor)</i>",
+            f"<b>Needed for a new-token buy:</b> {gas.get('required_lamports', 0) / 1e9:.6f}",
+            f"  <i>(incl. {gas.get('ata_rent', 0) / 1e9:.6f} token-account rent)</i>",
+            "",
+            f"{ok} <b>Can open new positions:</b> {'yes' if gas.get('ok') else 'NO'}",
+        ]
+        if warn:
+            parts.append(warn.strip())
+        parts += [
+            "",
+            f"<b>Floor / target:</b> {settings.GAS_FLOOR_SOL} / {settings.GAS_TARGET_SOL} SOL",
             f"<b>Reclaimable rent:</b> {reclaimable:.6f} SOL (~${reclaimable * px:.2f}) "
-            f"in {len(empties)} empty accounts\n\n"
-            "<code>/gas topup</code> to convert USDC into SOL now\n"
+              f"in {len(empties)} closable accounts",
+            "",
+            "<code>/gas topup</code> to convert USDC into SOL now",
             "<code>/reclaim</code> to recover the rent above",
+        ]
+        await update.message.reply_text(
+            "\n".join(parts),
             parse_mode=ParseMode.HTML,
         )
 
