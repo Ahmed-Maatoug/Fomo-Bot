@@ -167,79 +167,6 @@ class PaperTrader:
             try:
                 trade_id = trade["id"]
 
-                # ── Live On-Chain Sync Check ──────────
-                # If in LIVE mode and the token was already sold manually in Phantom/Jupiter,
-                # immediately detect that balance is 0, clear it from DB, and sync USDC balance.
-                # Note: Only check if trade is >= 25 seconds old (allows RPC indexer to cache the new buy)
-                opened_at_str = trade.get("opened_at")
-                trade_age = 999.0
-                if opened_at_str:
-                    try:
-                        if isinstance(opened_at_str, str):
-                            try:
-                                opened_at = datetime.fromisoformat(opened_at_str.replace('Z', '+00:00'))
-                            except ValueError:
-                                opened_at = datetime.strptime(opened_at_str, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
-                        else:
-                            opened_at = opened_at_str
-                        if opened_at.tzinfo is None:
-                            opened_at = opened_at.replace(tzinfo=timezone.utc)
-                        trade_age = (now - opened_at).total_seconds()
-                    except Exception:
-                        pass
-
-                if (settings.TRADING_MODE == "LIVE" and
-                    trade_age >= 25.0 and
-                    trade.get("chain", "").lower() == "solana" and
-                    self.solana_trader and
-                    settings.SOLANA_WALLET_ADDRESS):
-                    try:
-                        tok_bal = await self.solana_trader.get_token_balance(
-                            settings.SOLANA_WALLET_ADDRESS, trade["token_address"]
-                        )
-                        raw_bal = tok_bal.get("raw_amount", 0)
-                        if raw_bal <= 0:
-                            logger.info("SYNC: Token %s no longer in wallet (closed manually). Syncing position.", trade["token_symbol"])
-                            cur_p = trade["entry_price"]
-                            try:
-                                pinfo = await self.market_data.get_token_price(trade["token_address"], trade["chain"])
-                                if pinfo and pinfo.get("price_usd", 0) > 0:
-                                    cur_p = pinfo["price_usd"]
-                            except Exception:
-                                pass
-                            p_pnl_pct = ((cur_p - trade["entry_price"]) / trade["entry_price"] * 100) if trade["entry_price"] > 0 else 0.0
-                            p_pnl_usd = trade["position_size_usd"] * (p_pnl_pct / 100)
-                            await self.db.close_paper_trade(trade_id, cur_p, p_pnl_usd, p_pnl_pct, "CLOSED_MANUAL")
-                            self._highest_prices.pop(trade_id, None)
-
-                            # Resync portfolio balance with live on-chain USDC
-                            usdc_live = await self.solana_trader.get_usdc_balance(settings.SOLANA_WALLET_ADDRESS)
-                            if usdc_live > 0:
-                                port = await self.db.get_portfolio()
-                                if port:
-                                    await self.db.update_portfolio(
-                                        current_balance=usdc_live,
-                                        total_trades=port["total_trades"] + 1,
-                                        winning_trades=port["winning_trades"] + (1 if p_pnl_usd > 0 else 0),
-                                        total_pnl_usd=port["total_pnl_usd"] + p_pnl_usd,
-                                        total_pnl_pct=((usdc_live - port["initial_balance"]) / port["initial_balance"] * 100) if port["initial_balance"] > 0 else 0
-                                    )
-                            closed_positions.append({
-                                "trade_id": trade_id,
-                                "token_symbol": trade["token_symbol"],
-                                "token_address": trade["token_address"],
-                                "entry_price": trade["entry_price"],
-                                "exit_price": cur_p,
-                                "pnl_usd": p_pnl_usd,
-                                "pnl_pct": p_pnl_pct,
-                                "status": "CLOSED_MANUAL",
-                                "position_size": trade["position_size_usd"],
-                                "trader_name": trade.get("display_name", "Unknown"),
-                            })
-                            continue
-                    except Exception as se:
-                        logger.debug("Live sync check error for %s: %s", trade.get("token_symbol"), se)
-
                 # Fetch current price
                 price_data = await self.market_data.get_token_price(
                     trade["token_address"], trade["chain"]
@@ -293,7 +220,8 @@ class PaperTrader:
                     closed_info = await self._close_trade(
                         trade, trade["stop_loss_price"], pnl_usd, pnl_pct, close_status
                     )
-                    closed_positions.append(closed_info)
+                    if closed_info:
+                        closed_positions.append(closed_info)
                     continue
 
                 # ── 3-Tier Take-Profit (Scale-Out Architecture) ───────
@@ -316,10 +244,13 @@ class PaperTrader:
                                 sell_ratio=partial_ratio,
                                 slippage_bps=500
                             )
-                            if sell_res.get("success"):
-                                logger.info("⚡ LIVE TP1 CONFIRMED on Solscan: %s", sell_res.get("solscan_url"))
+                            if not sell_res.get("success"):
+                                logger.error("Live TP1 sell failed on Jupiter: %s. Will retry next pulse.", sell_res.get("error"))
+                                continue
+                            logger.info("⚡ LIVE TP1 CONFIRMED on Solscan: %s", sell_res.get("solscan_url"))
                         except Exception as e:
                             logger.error("Live TP1 sell error: %s", e)
+                            continue
 
                     await self.db.record_partial_scale_out(trade_id, partial_pnl_usd, new_size, new_sl, scale_stage=1)
                     self._trade_tp_stages[trade_id] = 1
@@ -365,10 +296,13 @@ class PaperTrader:
                                 sell_ratio=partial_ratio,
                                 slippage_bps=500
                             )
-                            if sell_res.get("success"):
-                                logger.info("⚡ LIVE TP2 CONFIRMED on Solscan: %s", sell_res.get("solscan_url"))
+                            if not sell_res.get("success"):
+                                logger.error("Live TP2 sell failed on Jupiter: %s. Will retry next pulse.", sell_res.get("error"))
+                                continue
+                            logger.info("⚡ LIVE TP2 CONFIRMED on Solscan: %s", sell_res.get("solscan_url"))
                         except Exception as e:
                             logger.error("Live TP2 sell error: %s", e)
+                            continue
 
                     await self.db.record_partial_scale_out(trade_id, partial_pnl_usd, new_size, new_sl, scale_stage=2)
                     self._trade_tp_stages[trade_id] = 2
@@ -406,7 +340,8 @@ class PaperTrader:
                     closed_info = await self._close_trade(
                         trade, current_price, pnl_usd, pnl_pct, "CLOSED_TP3"
                     )
-                    closed_positions.append(closed_info)
+                    if closed_info:
+                        closed_positions.append(closed_info)
                     continue
 
                 # ── Time-based Expiry ───────────────────
@@ -434,7 +369,8 @@ class PaperTrader:
                             closed_info = await self._close_trade(
                                 trade, current_price, pnl_usd, pnl_pct, "CLOSED_TIMEOUT"
                             )
-                            closed_positions.append(closed_info)
+                            if closed_info:
+                                closed_positions.append(closed_info)
                             logger.info(
                                 "TIMEOUT: %s closed after %.0fh | PnL: $%.2f (%.1f%%)",
                                 trade["token_symbol"], settings.POSITION_TIMEOUT_HOURS,
@@ -473,6 +409,7 @@ class PaperTrader:
                     err_msg = sell_res.get("error", "Unknown error")
                     if "Zero token balance" in err_msg:
                         logger.info("Live sell: token already zero in wallet for %s. Closing record.", trade["token_symbol"])
+                        status = "CLOSED_MANUAL"
                     else:
                         logger.error("Live exit swap failed on Jupiter for %s: %s. Retrying next pulse.", trade["token_symbol"], err_msg)
                         return None
@@ -598,4 +535,26 @@ class PaperTrader:
         pnl_usd = trade["position_size_usd"] * (pnl_pct / 100)
 
         closed = await self._close_trade(trade, cur_price, pnl_usd, pnl_pct, "CLOSED_MANUAL")
+        if not closed and trade.get("is_live") and self.solana_trader and settings.SOLANA_WALLET_ADDRESS:
+            # Check if tokens are already 0 in wallet (i.e. user already sold externally in Phantom)
+            try:
+                tok_bal = await self.solana_trader.get_token_balance(settings.SOLANA_WALLET_ADDRESS, trade["token_address"])
+                if tok_bal.get("raw_amount", 0) <= 0:
+                    logger.info("Manual close: tokens already 0 in wallet. Clearing DB record for trade #%d.", trade_id)
+                    await self.db.close_paper_trade(trade_id, cur_price, pnl_usd, pnl_pct, "CLOSED_MANUAL")
+                    self._highest_prices.pop(trade_id, None)
+                    return {
+                        "trade_id": trade_id,
+                        "token_symbol": trade["token_symbol"],
+                        "token_address": trade["token_address"],
+                        "entry_price": trade["entry_price"],
+                        "exit_price": cur_price,
+                        "pnl_usd": pnl_usd,
+                        "pnl_pct": pnl_pct,
+                        "status": "CLOSED_MANUAL",
+                        "position_size": trade["position_size_usd"],
+                        "trader_name": trade.get("display_name", "Unknown"),
+                    }
+            except Exception:
+                pass
         return closed

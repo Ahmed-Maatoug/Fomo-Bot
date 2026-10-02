@@ -184,11 +184,13 @@ async def position_check_loop(paper_trader: PaperTrader, bot: TelegramControlBot
             await asyncio.sleep(5)
             closed = await paper_trader.check_and_close_positions()
             for trade in closed:
-                pnl_sign = "+" if trade["pnl_usd"] >= 0 else ""
+                if not trade or not isinstance(trade, dict):
+                    continue
+                pnl_sign = "+" if trade.get("pnl_usd", 0) >= 0 else ""
                 logger.info(
                     "CLOSED: %s | PnL: %s$%.2f (%s%.1f%%) | %s",
-                    trade["token_symbol"], pnl_sign, trade["pnl_usd"],
-                    pnl_sign, trade["pnl_pct"], trade["status"]
+                    trade.get("token_symbol", "?"), pnl_sign, trade.get("pnl_usd", 0),
+                    pnl_sign, trade.get("pnl_pct", 0), trade.get("status", "")
                 )
                 await bot.send_trade_close_notification(trade)
         except asyncio.CancelledError:

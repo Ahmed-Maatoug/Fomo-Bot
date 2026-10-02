@@ -356,44 +356,52 @@ class SolanaLiveTrader:
             keypair = Keypair.from_base58_string(private_key_b58)
             user_pub = str(keypair.pubkey())
 
-            # Get token balance — try both SPL Token and Token-2022 programs
-            token_bal = await self.get_token_balance(user_pub, token_mint)
-            raw_available = token_bal.get("raw_amount", 0)
+            # Get token balance — try both SPL Token and Token-2022 programs with retry
+            raw_available = 0
+            for attempt in range(3):
+                token_bal = await self.get_token_balance(user_pub, token_mint)
+                raw_available = token_bal.get("raw_amount", 0)
 
-            # If standard SPL Token returned 0, try Token-2022 ATA
-            if raw_available <= 0:
-                try:
-                    token2022_program = Pubkey.from_string("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb")
-                    wallet_pubkey = Pubkey.from_string(user_pub.strip())
-                    mint_pubkey = Pubkey.from_string(token_mint.strip())
-                    seeds = [bytes(wallet_pubkey), bytes(token2022_program), bytes(mint_pubkey)]
-                    ata_program = Pubkey.from_string("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL")
-                    ata2022, _ = Pubkey.find_program_address(seeds, ata_program)
-                    session = await self._get_session()
-                    payload = {
-                        "jsonrpc": "2.0", "id": 1,
-                        "method": "getTokenAccountBalance",
-                        "params": [str(ata2022)]
-                    }
-                    for endpoint in self.rpc_urls:
-                        try:
-                            async with session.post(endpoint, json=payload, timeout=aiohttp.ClientTimeout(total=8)) as resp:
-                                if resp.status == 200:
-                                    data = await resp.json()
-                                    result = data.get("result")
-                                    if isinstance(result, dict) and "value" in result:
-                                        val = result["value"]
-                                        raw_available = int(val.get("amount", 0) or 0)
-                                        if raw_available > 0:
-                                            logger.info("Found %d tokens via Token-2022 ATA for %s", raw_available, token_mint[:10])
-                                            break
-                        except Exception:
-                            pass
-                except Exception as e:
-                    logger.debug("Token-2022 ATA lookup failed: %s", e)
+                # If standard SPL Token returned 0, try Token-2022 ATA
+                if raw_available <= 0:
+                    try:
+                        token2022_program = Pubkey.from_string("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb")
+                        wallet_pubkey = Pubkey.from_string(user_pub.strip())
+                        mint_pubkey = Pubkey.from_string(token_mint.strip())
+                        seeds = [bytes(wallet_pubkey), bytes(token2022_program), bytes(mint_pubkey)]
+                        ata_program = Pubkey.from_string("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL")
+                        ata2022, _ = Pubkey.find_program_address(seeds, ata_program)
+                        session = await self._get_session()
+                        payload = {
+                            "jsonrpc": "2.0", "id": 1,
+                            "method": "getTokenAccountBalance",
+                            "params": [str(ata2022)]
+                        }
+                        for endpoint in self.rpc_urls:
+                            try:
+                                async with session.post(endpoint, json=payload, timeout=aiohttp.ClientTimeout(total=8)) as resp:
+                                    if resp.status == 200:
+                                        data = await resp.json()
+                                        result = data.get("result")
+                                        if isinstance(result, dict) and "value" in result:
+                                            val = result["value"]
+                                            raw_available = int(val.get("amount", 0) or 0)
+                                            if raw_available > 0:
+                                                logger.info("Found %d tokens via Token-2022 ATA for %s", raw_available, token_mint[:10])
+                                                break
+                            except Exception:
+                                pass
+                    except Exception as e:
+                        logger.debug("Token-2022 ATA lookup failed: %s", e)
+
+                if raw_available > 0:
+                    break
+                if attempt < 2:
+                    logger.debug("Token balance not visible yet on RPC, retrying in 1.5s (attempt %d/3)...", attempt + 1)
+                    await asyncio.sleep(1.5)
 
             if raw_available <= 0:
-                return {"success": False, "error": "Zero token balance in wallet (checked both SPL Token and Token-2022)"}
+                return {"success": False, "error": "Zero token balance in wallet (checked both SPL Token and Token-2022 after 3 retries)"}
 
             sell_raw = int(raw_available * sell_ratio)
             if sell_raw <= 0:
