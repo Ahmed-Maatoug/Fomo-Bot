@@ -1261,7 +1261,7 @@ class TelegramControlBot:
             if w["chain"].lower() == "solana" and hasattr(self, "solana_trader") and self.solana_trader:
                 try:
                     sol_bal = await self.solana_trader.get_sol_balance(addr)
-                    usdc_bal = await self.solana_trader.get_usdc_balance(addr)
+                    usdc_bal = await self.solana_trader.get_usdc_balance(addr) or 0.0
                     bal_str = f"\nOn-Chain: <b>{sol_bal:.4f} SOL</b> | <b>${usdc_bal:.2f} USDC</b>"
                 except Exception:
                     pass
@@ -1637,7 +1637,7 @@ class TelegramControlBot:
             return
 
         sol = await self.solana_trader.get_sol_balance(addr)
-        usdc = await self.solana_trader.get_usdc_balance(addr)
+        usdc = await self.solana_trader.get_usdc_balance(addr) or 0.0
         probe = "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263"
         gas = await self.solana_trader.gas_requirement_lamports(addr, probe)
         empties = await self.solana_trader.list_empty_token_accounts(addr)

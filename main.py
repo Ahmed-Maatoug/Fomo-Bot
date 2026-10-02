@@ -269,16 +269,8 @@ async def gas_keeper_loop(solana: SolanaLiveTrader, bot: TelegramControlBot, db:
             if sol < settings.GAS_FLOOR_SOL:
                 logger.warning("Gas low: %.6f SOL < floor %.4f", sol, settings.GAS_FLOOR_SOL)
 
-                # Starved: take whatever rent is left even if it is only a couple of
-                # accounts, before resorting to selling USDC.
-                if settings.AUTO_RECLAIM_RENT:
-                    empties = await solana.list_empty_token_accounts(settings.SOLANA_WALLET_ADDRESS)
-                    if empties:
-                        res = await solana.close_empty_token_accounts(settings.SOLANA_PRIVATE_KEY)
-                        if res.get("closed"):
-                            logger.info("Gas keeper reclaimed %.6f SOL from %d dead accounts",
-                                        res["reclaimed_sol"], res["closed"])
-                            sol = res.get("sol_balance") or sol
+                # (the proactive block above already attempted a reclaim this pass and
+                #  the trader throttles repeats, so go straight to converting USDC)
 
                 # Still short? Convert a little USDC.
                 if sol < settings.GAS_FLOOR_SOL:
@@ -475,6 +467,12 @@ async def main():
         try:
             on_chain_sol = await solana_trader.get_sol_balance(settings.SOLANA_WALLET_ADDRESS)
             on_chain_usdc = await solana_trader.get_usdc_balance(settings.SOLANA_WALLET_ADDRESS)
+            if on_chain_usdc is None:
+                logger.warning(
+                    "Could not read on-chain USDC at startup (RPC failure). Falling back to "
+                    "PAPER_TRADING_BALANCE for seeding; reconciliation will correct it once "
+                    "the RPC recovers."
+                )
             if settings.SEED_BALANCE_FROM_CHAIN and on_chain_usdc and on_chain_usdc > 0:
                 seed = round(on_chain_usdc, 2)
                 logger.info("Seeding book from on-chain USDC: $%.2f", seed)
@@ -485,7 +483,7 @@ async def main():
     await db.init_portfolio(seed)
 
     # An existing book that has drifted from the wallet gets corrected before we trade.
-    if live and existed and settings.SEED_BALANCE_FROM_CHAIN and on_chain_usdc is not None:
+    if live and existed and settings.SEED_BALANCE_FROM_CHAIN and on_chain_usdc:
         book = float(existed["current_balance"])
         open_alloc = sum(float(t["position_size_usd"] or 0) for t in await db.get_open_trades())
         expected = on_chain_usdc

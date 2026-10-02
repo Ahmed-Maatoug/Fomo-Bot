@@ -742,6 +742,14 @@ class TradeEngine:
                 report["errors"].append(f"{symbol}: balance read failed ({e})")
                 continue
 
+            if not bal.get("ok"):
+                # The RPC could not answer. An outage must never be read as "the wallet
+                # holds none of this token" — that would close a live position as phantom.
+                report["errors"].append(
+                    f"{symbol}: balance unknown (all RPCs failed) — skipped, not judged"
+                )
+                continue
+
             raw = int(bal.get("raw_amount") or 0)
             opened_at = self._parse_ts(trade.get("opened_at"))
             age = (datetime.now(timezone.utc) - opened_at).total_seconds() if opened_at else 1e9
@@ -821,8 +829,29 @@ class TradeEngine:
         if fix_balance:
             try:
                 usdc = await self.solana_trader.get_usdc_balance(wallet)
+                if usdc is None:
+                    report["errors"].append(
+                        "book balance NOT reconciled — on-chain USDC could not be read "
+                        "(all RPCs failed). Leaving the book untouched."
+                    )
+                    logger.warning("Reconcile: USDC unreadable, refusing to adjust the book")
+                    return report
+
                 portfolio = await self.db.get_portfolio()
                 book = float(portfolio["current_balance"]) if portfolio else 0.0
+
+                # A read of exactly zero against a non-trivial book is far more likely to
+                # be a bad read than a genuinely emptied wallet. Refuse to act on it.
+                if usdc == 0.0 and book > 1.0:
+                    report["errors"].append(
+                        f"on-chain USDC read as $0.00 against a book of ${book:.2f} — "
+                        f"treating that as a bad read, not an empty wallet. Book untouched."
+                    )
+                    logger.warning(
+                        "Reconcile: refusing to zero a $%.2f book on a $0.00 USDC read", book
+                    )
+                    return report
+
                 if abs(usdc - book) > max(0.50, book * 0.02):
                     await self.db.set_portfolio_balance(
                         usdc,

@@ -452,6 +452,92 @@ async def test_trader_scoring_discriminates():
           min(thin, nopnl, tiny) < settings.MIN_TRUST_SCORE_TO_COPY <= max(strong, good))
 
 
+async def test_rpc_outage_cannot_zero_the_book():
+    """
+    REGRESSION: the first live deploy wiped a healthy $93.70 book to $0.00.
+
+    The public RPC returned 429, get_token_balance reported a clean 0.0, and
+    reconciliation believed the wallet was empty and "corrected" the book to zero —
+    which bricks trading entirely. An outage must never be readable as an empty wallet.
+    """
+    print("\n[13] An RPC outage must not zero the book")
+    db = await fresh_db(balance=93.70)
+    md = FakeMarketData()
+
+    class DeadRPC:
+        """Every RPC call fails, exactly like a rate-limited host."""
+        async def get_usdc_balance(self, addr):
+            return None                      # unreadable, NOT zero
+        async def get_token_balance(self, addr, mint):
+            return {"ui_amount": 0.0, "raw_amount": 0, "decimals": 0,
+                    "program": None, "ok": False}
+        async def list_nonempty_token_accounts(self, addr):
+            return []
+
+    class ZeroRPC(DeadRPC):
+        """RPC answers, but reports a zero balance against a funded book."""
+        async def get_usdc_balance(self, addr):
+            return 0.0
+        async def get_token_balance(self, addr, mint):
+            return {"ui_amount": 0.0, "raw_amount": 0, "decimals": 0,
+                    "program": None, "ok": True}
+
+    engine = TradeEngine(db, md, solana_trader=DeadRPC())
+    settings.TRADING_MODE = "LIVE"
+    settings.SOLANA_WALLET_ADDRESS = "TESTWALLET"
+    try:
+        rep = await engine.reconcile(fix_balance=True)
+        p = await db.get_portfolio()
+        check("unreadable balance leaves the book untouched",
+              abs(p["current_balance"] - 93.70) < 1e-9, f"${p['current_balance']:.2f}")
+        check("the failure is reported rather than silently applied",
+              any("could not be read" in e for e in rep["errors"]),
+              "; ".join(rep["errors"])[:70])
+
+        engine2 = TradeEngine(db, md, solana_trader=ZeroRPC())
+        rep2 = await engine2.reconcile(fix_balance=True)
+        p = await db.get_portfolio()
+        check("a $0.00 read against a funded book is refused",
+              abs(p["current_balance"] - 93.70) < 1e-9, f"${p['current_balance']:.2f}")
+        check("that refusal is reported too",
+              any("bad read" in e for e in rep2["errors"]),
+              "; ".join(rep2["errors"])[:70])
+    finally:
+        settings.TRADING_MODE = "PAPER"
+
+
+async def test_phantom_detection_needs_a_real_read():
+    """A rate-limited balance read must never close a live position as 'phantom'."""
+    print("\n[14] Phantom detection requires a genuine read")
+    db = await fresh_db(balance=100.0)
+    md = FakeMarketData()
+
+    class DeadRPC:
+        async def get_usdc_balance(self, addr): return None
+        async def get_token_balance(self, addr, mint):
+            return {"ui_amount": 0.0, "raw_amount": 0, "decimals": 0,
+                    "program": None, "ok": False}
+        async def list_nonempty_token_accounts(self, addr): return []
+
+    engine = TradeEngine(db, md, solana_trader=DeadRPC())
+    tid = await open_test_position(db, engine, md, size=10.0, entry=1.0, addr="LIVEMINT")
+    async with db._connect() as conn:
+        await conn.execute("UPDATE paper_trades SET is_live = 1, opened_at = '2020-01-01 00:00:00' WHERE id = ?", (tid,))
+        await conn.commit()
+
+    settings.TRADING_MODE = "LIVE"
+    settings.SOLANA_WALLET_ADDRESS = "TESTWALLET"
+    try:
+        rep = await engine.reconcile(fix_balance=False)
+        check("no position closed on an unreadable balance", rep["phantom_closed"] == 0,
+              f"closed {rep['phantom_closed']}")
+        check("the position is still open", len(await db.get_open_trades()) == 1)
+        check("the skip is reported", any("unknown" in e for e in rep["errors"]),
+              "; ".join(rep["errors"])[:70])
+    finally:
+        settings.TRADING_MODE = "PAPER"
+
+
 async def main():
     print("=" * 78)
     print("FOMO BOT — INTEGRATION TESTS (PAPER mode, throwaway DB, no network)")
@@ -462,7 +548,9 @@ async def main():
               test_stop_loss, test_unreliable_price_does_not_trigger_exit,
               test_no_double_settlement, test_exposure_and_duplicates,
               test_balance_never_negative, test_mirror_whale_sell,
-              test_trader_scoring_discriminates):
+              test_trader_scoring_discriminates,
+              test_rpc_outage_cannot_zero_the_book,
+              test_phantom_detection_needs_a_real_read):
         try:
             await t()
         except Exception as e:

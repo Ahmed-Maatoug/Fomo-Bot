@@ -52,8 +52,16 @@ ATA_PROGRAM = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
 
 DEFAULT_RPCS = [
     "https://api.mainnet-beta.solana.com",
+    "https://solana-rpc.publicnode.com",
     "https://api.mainnet.solana.com",
 ]
+
+# Once an endpoint 429s, stop hammering it for this long. Render's shared egress IPs are
+# aggressively rate-limited by the public Solana RPC, which on the first live deploy
+# produced cascading failures — including a balance read of 0 that zeroed the book.
+RPC_COOLDOWN_AFTER_429_SEC = 30.0
+# Collapse duplicate reads inside a single reconcile/keeper pass.
+RPC_READ_CACHE_TTL = 3.0
 
 # Measured live on mainnet 2026-10-02 (verified via getMinimumBalanceForRentExemption).
 # Re-queried at runtime and cached; these are only the fallbacks.
@@ -115,6 +123,9 @@ class SolanaLiveTrader:
         self._rent_cache = {}
         self._decimals_cache = {}
         self._last_gas_topup_ts = 0.0
+        self._last_reclaim_ts = 0.0
+        self._rpc_cooldown = {}      # endpoint -> monotonic ts until which to skip it
+        self._read_cache = {}        # (method, params) -> (expires_at, response)
 
     async def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
@@ -145,26 +156,58 @@ class SolanaLiveTrader:
         every endpoint failed to answer at all. A 429 is treated as a transport
         failure so we fail over instead of silently reporting a zero balance.
         """
+        now = time.monotonic()
+
+        # Short read cache: reconcile + gas keeper can ask the same question several
+        # times within a second, which on a rate-limited host is self-inflicted damage.
+        cacheable = method in ("getBalance", "getTokenAccountBalance",
+                               "getTokenAccountsByOwner", "getAccountInfo")
+        key = None
+        if cacheable:
+            key = (method, repr(params))
+            hit = self._read_cache.get(key)
+            if hit and hit[0] > now:
+                return hit[1]
+
         session = await self._get_session()
         payload = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
         last_err = None
+        skipped_cooling = 0
+
         for endpoint in self.rpc_urls:
+            if self._rpc_cooldown.get(endpoint, 0) > now:
+                skipped_cooling += 1
+                continue
             try:
                 async with session.post(
                     endpoint, json=payload, timeout=aiohttp.ClientTimeout(total=timeout)
                 ) as resp:
                     if resp.status == 429:
-                        last_err = f"429 rate limited by {endpoint[:30]}"
-                        logger.warning("RPC %s rate limited on %s", endpoint[:30], method)
+                        self._rpc_cooldown[endpoint] = now + RPC_COOLDOWN_AFTER_429_SEC
+                        last_err = f"429 rate limited by {endpoint[:34]}"
+                        logger.warning("RPC %s rate limited on %s — backing off %.0fs",
+                                       endpoint[:34], method, RPC_COOLDOWN_AFTER_429_SEC)
                         continue
                     if resp.status != 200:
-                        last_err = f"HTTP {resp.status} from {endpoint[:30]}"
+                        last_err = f"HTTP {resp.status} from {endpoint[:34]}"
                         continue
-                    return await resp.json()
+                    data = await resp.json()
+                    if cacheable and key:
+                        if len(self._read_cache) > 500:
+                            self._read_cache.clear()
+                        self._read_cache[key] = (now + RPC_READ_CACHE_TTL, data)
+                    return data
             except Exception as e:
-                last_err = f"{endpoint[:30]}: {e}"
-                logger.debug("RPC %s %s error: %s", endpoint[:30], method, e)
-        if last_err:
+                last_err = f"{endpoint[:34]}: {e}"
+                logger.debug("RPC %s %s error: %s", endpoint[:34], method, e)
+
+        if skipped_cooling and skipped_cooling == len(self.rpc_urls):
+            logger.warning(
+                "Every RPC is in rate-limit cooldown; %s skipped. Set SOLANA_RPC_URL to a "
+                "dedicated endpoint (Helius/QuickNode) — shared hosts get throttled hard.",
+                method,
+            )
+        elif last_err:
             logger.warning("All RPCs failed for %s (%s)", method, last_err)
         return None
 
@@ -222,21 +265,43 @@ class SolanaLiveTrader:
         sol = await self.get_sol_balance(pubkey_str)
         return None if sol is None else int(round(sol * 1e9))
 
-    async def get_usdc_balance(self, pubkey_str: str) -> float:
+    async def get_usdc_balance(self, pubkey_str: str) -> float | None:
+        """
+        USDC balance, or None when it genuinely could not be read.
+
+        Returning 0.0 on an RPC outage is what wiped the portfolio book to $0 on the
+        first live deploy: reconciliation believed the wallet was empty and "corrected"
+        a perfectly good $93.70 book to zero.
+        """
         tok = await self.get_token_balance(pubkey_str, USDC_MINT)
+        if not tok.get("ok"):
+            return None
         return float(tok.get("ui_amount", 0.0) or 0.0)
 
     async def get_token_balance(self, pubkey_str: str, token_mint: str) -> dict:
         """
-        SPL token balance, checking the legacy ATA, the Token-2022 ATA, and finally
-        the owner index. Returns {"ui_amount", "raw_amount", "decimals", "program"}.
+        SPL token balance across the legacy ATA, the Token-2022 ATA, and the owner index.
+
+        Returns {"ui_amount", "raw_amount", "decimals", "program", "ok"}.
+
+        `ok` is the important field: it is False when NO rpc endpoint actually answered,
+        which must never be confused with a genuine zero balance. A rate-limited RPC
+        previously returned a clean 0.0 here, and callers treated that as fact — which
+        zeroed the portfolio book and would have closed real positions as "phantom".
+        A balance of 0 with ok=True means the wallet truly holds none.
         """
+        answered = False
+
         for program in (TOKEN_PROGRAM, TOKEN_2022_PROGRAM):
             ata = derive_ata(pubkey_str, token_mint, program)
             if not ata:
                 continue
             d = await self._rpc("getTokenAccountBalance", [ata], timeout=8.0)
-            if d and "error" not in d:
+            if d is None:
+                continue                      # transport failure — tells us nothing
+            # An "account not found" error IS a real answer: the ATA does not exist.
+            answered = True
+            if "error" not in d:
                 val = (d.get("result") or {}).get("value")
                 if isinstance(val, dict):
                     raw = int(val.get("amount", 0) or 0)
@@ -246,6 +311,7 @@ class SolanaLiveTrader:
                             "raw_amount": raw,
                             "decimals": int(val.get("decimals", 0) or 0),
                             "program": program,
+                            "ok": True,
                         }
 
         # Fallback: ask the indexer across both programs
@@ -255,8 +321,9 @@ class SolanaLiveTrader:
                 [pubkey_str, {"mint": token_mint, "programId": program}, {"encoding": "jsonParsed"}],
                 timeout=8.0,
             )
-            if not d or "error" in d:
+            if d is None or "error" in d:
                 continue
+            answered = True
             accounts = ((d.get("result") or {}).get("value")) or []
             for acc in accounts:
                 try:
@@ -268,11 +335,18 @@ class SolanaLiveTrader:
                             "raw_amount": raw,
                             "decimals": int(info.get("decimals", 0) or 0),
                             "program": program,
+                            "ok": True,
                         }
                 except Exception:
                     continue
 
-        return {"ui_amount": 0.0, "raw_amount": 0, "decimals": 0, "program": None}
+        if not answered:
+            logger.warning(
+                "Token balance for %s is UNKNOWN — every RPC failed. Reporting ok=False "
+                "so callers do not mistake an outage for an empty wallet.", token_mint[:12],
+            )
+        return {"ui_amount": 0.0, "raw_amount": 0, "decimals": 0,
+                "program": None, "ok": answered}
 
     async def ata_exists(self, pubkey_str: str, token_mint: str) -> bool:
         """True if the wallet already has a token account for this mint (either program)."""
@@ -363,6 +437,9 @@ class SolanaLiveTrader:
         usdc_needed = round(min(max(need_sol * sol_price, 1.5), max_usdc), 2)
 
         usdc_bal = await self.get_usdc_balance(owner)
+        if usdc_bal is None:
+            return {"success": False, "error": "Could not read USDC balance (all RPCs failed)",
+                    "skipped": True}
         if usdc_bal < usdc_needed:
             return {
                 "success": False,
@@ -767,6 +844,11 @@ class SolanaLiveTrader:
 
         # 2. Choose the funding asset
         usdc_bal = await self.get_usdc_balance(owner)
+        if usdc_bal is None:
+            # Never guess at the balance before spending real money.
+            return {"success": False,
+                    "error": "Could not read USDC balance (all RPCs failed) — refusing to "
+                             "size a trade against an unknown balance"}
         sol_bal_lamports = gas.get("spendable_lamports", 0)
 
         if usdc_bal >= max(1.0, amount_usd * 0.5):
@@ -968,15 +1050,48 @@ class SolanaLiveTrader:
                 continue
             for acc in ((d.get("result") or {}).get("value")) or []:
                 try:
-                    info = acc["account"]["data"]["parsed"]["info"]
+                    parsed = acc["account"]["data"]["parsed"]
+                    info = parsed["info"]
                     raw = int(info["tokenAmount"].get("amount", 0) or 0)
-                    if raw == 0:
-                        found.append({
-                            "pubkey": acc["pubkey"],
-                            "mint": info.get("mint"),
-                            "program": program,
-                            "lamports": int(acc["account"].get("lamports", 0) or 0),
-                        })
+                    if raw != 0:
+                        continue
+
+                    # CLOSABILITY. A zero balance is not sufficient — attempting to close
+                    # an account we are not permitted to close fails the WHOLE batch
+                    # transaction with OwnerMismatch (0x4), which is what made the first
+                    # live reclaim recover nothing from 34 accounts.
+                    if info.get("owner") != owner:
+                        continue
+
+                    # If a closeAuthority is set to anyone else, only THEY can close it.
+                    close_auth = info.get("closeAuthority")
+                    if close_auth and close_auth != owner:
+                        continue
+
+                    # Frozen accounts cannot be closed.
+                    if info.get("state") not in (None, "initialized"):
+                        continue
+
+                    # Token-2022 with withheld transfer fees must have them harvested
+                    # to the mint first; closing is rejected until then.
+                    withheld = 0
+                    for ext in (parsed.get("extensions") or []) + (info.get("extensions") or []):
+                        if ext.get("extension") == "transferFeeAmount":
+                            try:
+                                withheld = int(
+                                    (ext.get("state") or {}).get("withheldAmount", 0) or 0
+                                )
+                            except (TypeError, ValueError):
+                                withheld = 0
+                    if withheld > 0:
+                        continue
+
+                    found.append({
+                        "pubkey": acc["pubkey"],
+                        "mint": info.get("mint"),
+                        "program": program,
+                        "lamports": int(acc["account"].get("lamports", 0) or 0),
+                    })
                 except Exception:
                     continue
         return found
@@ -1029,6 +1144,13 @@ class SolanaLiveTrader:
             return {"success": False, "error": f"Invalid SOLANA_PRIVATE_KEY: {e}"}
         owner_pub = keypair.pubkey()
         owner = str(owner_pub)
+
+        # The proactive keeper and the gas-starved path both call this; without a throttle
+        # they fire back to back and double the RPC load on an already-limited host.
+        if time.monotonic() - self._last_reclaim_ts < 120:
+            return {"success": False, "closed": 0, "reclaimed_sol": 0.0,
+                    "throttled": True, "message": "Reclaim ran recently; skipping"}
+        self._last_reclaim_ts = time.monotonic()
 
         empties = await self.list_empty_token_accounts(owner)
         # Never close the USDC or WSOL accounts — we need them for every trade.
@@ -1085,12 +1207,26 @@ class SolanaLiveTrader:
                 closed += len(batch)
                 reclaimed += sum(e["lamports"] for e in batch)
                 sigs.append(conf["signature"])
+                continue
+
+            # One un-closable account rejects the entire transaction, so retry the batch
+            # one account at a time and salvage the rest instead of losing all of it.
+            if len(batch) > 1:
+                logger.info("Batch of %d rejected — retrying individually", len(batch))
+                for e in batch:
+                    one = await self._close_one(keypair, owner_pub, e)
+                    if one:
+                        closed += 1
+                        reclaimed += e["lamports"]
+                        sigs.append(one)
+                    await asyncio.sleep(0.4)
             else:
-                errors.append(conf.get("error") or "close batch failed")
+                errors.append(conf.get("error") or "close failed")
 
         new_sol = await self.get_sol_balance(owner)
-        logger.info("RENT RECLAIM done: closed %d accounts, recovered %.6f SOL (balance now %.6f)",
-                    closed, reclaimed / 1e9, new_sol if new_sol is not None else -1)
+        logger.info("RENT RECLAIM done: closed %d of %d accounts, recovered %.6f SOL (SOL now %s)",
+                    closed, len(empties), reclaimed / 1e9,
+                    f"{new_sol:.6f}" if new_sol is not None else "unreadable")
 
         return {
             "success": closed > 0,
@@ -1101,6 +1237,37 @@ class SolanaLiveTrader:
             "errors": errors,
             "sol_balance": new_sol,
         }
+
+    async def _close_one(self, keypair, owner_pub, entry: dict) -> str | None:
+        """Close a single token account. Used to salvage a batch that was rejected."""
+        try:
+            ix = Instruction(
+                program_id=Pubkey.from_string(entry["program"]),
+                accounts=[
+                    AccountMeta(pubkey=Pubkey.from_string(entry["pubkey"]),
+                                is_signer=False, is_writable=True),
+                    AccountMeta(pubkey=owner_pub, is_signer=False, is_writable=True),
+                    AccountMeta(pubkey=owner_pub, is_signer=True, is_writable=False),
+                ],
+                data=bytes([IX_CLOSE_ACCOUNT]),
+            )
+            bh = await self._rpc("getLatestBlockhash", [{"commitment": "confirmed"}], timeout=10.0)
+            blockhash = bh["result"]["value"]["blockhash"]
+            lvbh = bh["result"]["value"]["lastValidBlockHeight"]
+            msg = MessageV0.try_compile(
+                payer=owner_pub, instructions=[ix],
+                address_lookup_table_accounts=[],
+                recent_blockhash=Hash.from_string(blockhash),
+            )
+            tx = VersionedTransaction(msg, [keypair])
+            conf = await self._send_and_confirm(
+                base64.b64encode(bytes(tx)).decode("utf-8"), lvbh,
+                label=f"CLOSE {entry['mint'][:8] if entry.get('mint') else '?'}",
+            )
+            return conf.get("signature") if conf.get("success") else None
+        except Exception as e:
+            logger.debug("Single close failed for %s: %s", entry.get("pubkey", "")[:12], e)
+            return None
 
     # ──────────────────────────────────────────────
     #  Withdraw
@@ -1176,6 +1343,8 @@ class SolanaLiveTrader:
         owner = str(keypair.pubkey())
 
         bal = await self.get_usdc_balance(owner)
+        if bal is None:
+            return {"success": False, "error": "Could not read USDC balance"}
         amount = bal if usdc_amount <= 0 else min(usdc_amount, bal)
         if amount <= 0:
             return {"success": False, "error": f"No USDC to withdraw (balance ${bal:.2f})"}
