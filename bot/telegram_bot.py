@@ -321,16 +321,33 @@ class TelegramControlBot:
 
             ws_status = "LIVE" if auto_stats.get("ws_connected") else "Polling"
 
+            # Report the REAL execution mode. This used to be the hardcoded string
+            # "Autonomous Paper Trading" regardless of TRADING_MODE, which told the
+            # operator their money was simulated while real swaps were executing.
+            live = settings.TRADING_MODE == "LIVE"
+            mode_line = ("\u26a1 LIVE TRADING - REAL FUNDS" if live
+                         else "\U0001F4DD PAPER TRADING - simulated")
+
+            halted = await self.db.is_halted()
+            halt_line = ""
+            if halted:
+                reason = await self.db.get_state("halt_reason", "")
+                halt_line = f"\U0001F6D1 <b>HALTED</b> - {reason}\n   <i>/resume to re-enable</i>\n"
+
             msg = (
                 "<b>FOMO Copy Trading Bot</b>\n"
                 "========================\n\n"
                 f"Uptime: {hours}h {minutes}m {seconds}s\n"
-                f"Mode: Autonomous Paper Trading\n\n"
+                f"Mode: <b>{mode_line}</b>\n"
+                f"{halt_line}\n"
                 f"<b>FOMO Connection:</b>\n"
                 f"Elite traders: {auto_stats.get('elite_traders', 0)}\n"
                 f"Trades detected: {auto_stats.get('trades_seen', 0)}\n"
                 f"Real-time feed: {ws_status}\n"
-                f"Scans completed: {auto_stats.get('scan_count', 0)}\n\n"
+                f"Scans completed: {auto_stats.get('scan_count', 0)}\n"
+                f"Alerts seen: {auto_stats.get('alerts_seen', 0)}\n"
+                f"Traders learned: {auto_stats.get('traders_resolved_cached', 0)} "
+                f"(budget {auto_stats.get('resolutions_today', '-')})\n\n"
                 f"<b>Trading:</b>\n"
                 f"Tokens traded: {auto_stats.get('tokens_traded', 0)}\n"
                 f"Open positions: {len(open_trades)}/{settings.MAX_OPEN_POSITIONS}\n"

@@ -718,8 +718,9 @@ class TradeEngine:
         phantom position whose fabricated PnL was credited to the real book — the
         mechanism that inflated the balance ~26x and produced a 100%-of-capital trade.
         """
-        report = {"checked": 0, "phantom_closed": 0, "orphans": 0, "balance_adjusted": None,
-                  "notes": [], "errors": []}
+        report = {"checked": 0, "phantom_closed": 0, "orphans": 0, "adopted": 0,
+                  "dust": 0, "balance_adjusted": None,
+                  "notes": [], "dust_notes": [], "errors": []}
 
         if not (settings.TRADING_MODE == "LIVE" and self.solana_trader
                 and settings.SOLANA_WALLET_ADDRESS):
@@ -807,9 +808,9 @@ class TradeEngine:
                             "So11111111111111111111111111111111111111112"):
                     continue
                 if mint not in tracked:
-                    report["orphans"] += 1
                     adopted = await self._adopt_orphan(h)
                     if adopted:
+                        report["orphans"] += 1
                         report["adopted"] = report.get("adopted", 0) + 1
                         report["notes"].append(
                             f"ADOPTED orphan {adopted['symbol']} ({h.get('ui_amount')} tokens, "
@@ -817,10 +818,17 @@ class TradeEngine:
                             f"it now has a stop loss again"
                         )
                     else:
-                        report["notes"].append(
-                            f"orphan holding: {h.get('ui_amount')} of {mint[:12]} is in the wallet "
-                            f"with no open position tracking it (could not adopt — "
-                            f"unpriceable or below the minimum size)"
+                        # Could not adopt: either unpriceable or worth less than the
+                        # minimum position size. This is DUST, not a managed position,
+                        # and it is a permanent state — reporting it as an "orphan"
+                        # every cycle would alert the operator forever about nothing
+                        # they can act on. Counted separately and left out of the
+                        # actionable total.
+                        report["dust"] = report.get("dust", 0) + 1
+                        report.setdefault("dust_notes", []).append(
+                            f"{h.get('ui_amount')} of {mint[:12]} (below the "
+                            f"${settings.MIN_POSITION_SIZE_USD:.0f} minimum or unpriceable) "
+                            f"— ignored, reclaim will sweep the account when it empties"
                         )
         except Exception as e:
             report["errors"].append(f"orphan scan failed: {e}")

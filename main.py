@@ -202,23 +202,41 @@ async def reconcile_loop(engine: TradeEngine, bot: TelegramControlBot):
     interval = settings.RECONCILE_INTERVAL_SECONDS
     logger.info("Reconcile loop started (every %.0fs)", interval)
     await asyncio.sleep(60)
+    last_alert = None
 
     while True:
         try:
             rep = await engine.reconcile(fix_balance=True)
-            if rep["phantom_closed"] or rep["orphans"] or rep.get("balance_adjusted"):
+
+            # Only ACTIONABLE findings are worth waking the operator. Dust that cannot
+            # be adopted is a permanent, unchanging condition; alerting on it every
+            # cycle would train them to ignore the channel, and a real reconcile alert
+            # is something they must not miss.
+            actionable = (rep["phantom_closed"] or rep.get("adopted")
+                          or rep.get("balance_adjusted"))
+
+            if rep.get("dust"):
+                logger.info("Reconcile: %d dust holding(s) ignored — %s",
+                            rep["dust"], "; ".join(rep.get("dust_notes", [])[:3]))
+
+            if actionable:
                 logger.warning(
-                    "RECONCILE: %d phantom closed, %d orphans, balance %s",
-                    rep["phantom_closed"], rep["orphans"],
+                    "RECONCILE: %d phantom closed, %d adopted, balance %s",
+                    rep["phantom_closed"], rep.get("adopted", 0),
                     rep.get("balance_adjusted") or "unchanged",
                 )
                 detail = "\n".join(f"• {n}" for n in rep["notes"][:8]) or "see logs"
-                try:
-                    await bot.notify_admin(
-                        "🔄 <b>Reconciliation adjusted the book</b>\n\n" + detail
-                    )
-                except Exception:
-                    pass
+                # Don't repeat an identical alert cycle after cycle.
+                if detail != last_alert:
+                    last_alert = detail
+                    try:
+                        await bot.notify_admin(
+                            "🔄 <b>Reconciliation adjusted the book</b>\n\n" + detail
+                        )
+                    except Exception:
+                        pass
+            else:
+                last_alert = None
             await asyncio.sleep(interval)
         except asyncio.CancelledError:
             break
