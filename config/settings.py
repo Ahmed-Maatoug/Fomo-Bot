@@ -189,6 +189,10 @@ USE_ALERT_FEED = _b("USE_ALERT_FEED", "true")
 ALERT_FEED_LIMIT = _i("ALERT_FEED_LIMIT", "100")
 # Seconds between REST polls of /v2/alerts. 7200 = 12/day = 1,500 credits/day.
 ALERT_POLL_INTERVAL_SECONDS = _f("ALERT_POLL_INTERVAL_SECONDS", "7200")
+# Credits we allow ourselves per UTC day. 250,000/month / 30 = 8,333. The alert
+# poll interval is derived from what is left of this, so a websocket outage
+# degrades to slower polling instead of burning the month in 1.4 days.
+DAILY_CREDIT_BUDGET = _i("DAILY_CREDIT_BUDGET", "8000")
 # Prefer the websocket; only poll REST when the socket is down or on the interval above.
 PREFER_WEBSOCKET = _b("PREFER_WEBSOCKET", "true")
 

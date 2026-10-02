@@ -92,6 +92,8 @@ class AutoTrader:
         self._last_alert_count = 0
         self._last_alert_poll = 0.0
         self._alert_polls = 0
+        self._credit_day = None
+        self._credits_spent = 0
         self._resolutions_today = 0
         self._resolution_day = None
         self._resolved_cache = {}          # handle -> trader dict or None (unqualified)
@@ -178,6 +180,7 @@ class AutoTrader:
                         continue
                     data = await resp.json()
 
+                await self._spend_credits(250, f"leaderboard/{window}")
                 traders = data.get("traders")
                 if not isinstance(traders, list):
                     logger.warning("Leaderboard %s: unexpected payload shape", window)
@@ -380,6 +383,61 @@ class AutoTrader:
     #  the alerts feed.
     # ──────────────────────────────────────────────
 
+
+    # ──────────────────────────────────────────────
+    #  FOMO credit budget
+    #
+    #  The free tier is 250,000 credits/MONTH. /v2/alerts costs 125, a leaderboard
+    #  window 250, resolving a trader 2,500. Polling alerts every 60s costs 180,000 a
+    #  DAY, so an unguarded fallback exhausts the month in under two days and the bot
+    #  then goes silently blind. Spend is tracked per UTC day and the alert poll
+    #  interval is derived from what is left.
+    # ──────────────────────────────────────────────
+
+    async def _credit_state(self) -> tuple[str, int]:
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        if self._credit_day != today:
+            self._credit_day = today
+            try:
+                self._credits_spent = int(await self.db.get_state(f"credits:{today}", "0"))
+            except (ValueError, TypeError):
+                self._credits_spent = 0
+        return today, self._credits_spent
+
+    async def _spend_credits(self, n: int, what: str = "") -> None:
+        today, spent = await self._credit_state()
+        self._credits_spent = spent + n
+        try:
+            await self.db.set_state(f"credits:{today}", str(self._credits_spent))
+        except Exception:
+            pass
+        if self._credits_spent > settings.DAILY_CREDIT_BUDGET:
+            logger.warning(
+                "FOMO credits for today: %d/%d spent (%s) — alert polling will slow down",
+                self._credits_spent, settings.DAILY_CREDIT_BUDGET, what,
+            )
+
+    async def _alert_poll_interval(self) -> float:
+        """
+        Seconds to wait before the next REST alert poll.
+
+        Derived from credits remaining and seconds remaining in the UTC day, so a fresh
+        budget polls fast and a depleted one stretches out instead of going over.
+        """
+        _, spent = await self._credit_state()
+        remaining = settings.DAILY_CREDIT_BUDGET - spent
+        if remaining <= 0:
+            return 3600.0
+
+        now = datetime.now(timezone.utc)
+        end = now.replace(hour=23, minute=59, second=59, microsecond=0)
+        secs_left = max(60.0, (end - now).total_seconds())
+
+        affordable = max(1.0, remaining / 125.0)
+        sustainable = secs_left / affordable
+        # Never faster than 60s, never slower than the configured ceiling.
+        return max(60.0, min(settings.ALERT_POLL_INTERVAL_SECONDS, sustainable))
+
     async def _fetch_alerts(self, force: bool = False) -> list[dict]:
         """
         Pull fresh alerts via REST, de-duplicated by alert id.
@@ -390,13 +448,17 @@ class AutoTrader:
         """
         now = time.monotonic()
         if not force:
+            # Websocket up: REST is only a safety net, poll rarely.
             if (settings.PREFER_WEBSOCKET and self._ws_connected
                     and now - self._last_alert_poll < settings.ALERT_POLL_INTERVAL_SECONDS):
                 return []
-            if now - self._last_alert_poll < min(60.0, settings.ALERT_POLL_INTERVAL_SECONDS):
+            # Websocket down: poll as fast as the remaining credit budget sustains.
+            interval = await self._alert_poll_interval()
+            if now - self._last_alert_poll < interval:
                 return []
         self._last_alert_poll = now
         self._alert_polls += 1
+        await self._spend_credits(125, "alerts")
 
         session = await self._get_session()
         # Server-side filters: the API supports ?type= and ?chain=, so we ask only for
@@ -641,6 +703,7 @@ class AutoTrader:
         # the same batch, and an await here let three lookups past a budget of two.
         self._resolutions_today += 1
         await self.db.set_state(f"resolutions:{today}", str(self._resolutions_today))
+        await self._spend_credits(2500, f"resolve/{handle}")
 
         session = await self._get_session()
         try:
@@ -1167,6 +1230,7 @@ class AutoTrader:
             "last_candidates": self._last_alert_count,
             "mirror_sells": settings.MIRROR_WHALE_SELLS,
             "alert_rest_polls": self._alert_polls,
+            "credits_today": f"{self._credits_spent}/{settings.DAILY_CREDIT_BUDGET}",
             "traders_resolved_cached": len(self._resolved_cache),
             "resolutions_today": f"{self._resolutions_today}/{settings.MAX_TRADER_RESOLUTIONS_PER_DAY}",
         }

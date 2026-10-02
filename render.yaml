@@ -175,6 +175,8 @@ services:
       # would cost 180,000/DAY and exhaust the month in under two days.
       - key: PREFER_WEBSOCKET
         value: "true"
+      - key: DAILY_CREDIT_BUDGET
+        value: "8000"
       - key: ALERT_POLL_INTERVAL_SECONDS
         value: "7200"
       - key: LEADERBOARD_REFRESH_SECONDS
