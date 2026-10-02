@@ -30,6 +30,11 @@ class Database:
         conn.row_factory = aiosqlite.Row
         await conn.execute("PRAGMA journal_mode=WAL")
         await conn.execute("PRAGMA foreign_keys=ON")
+        # Without this, two concurrent writers (the 5s position loop vs the 3min scan
+        # loop vs a Telegram command) raise "database is locked", which the caller
+        # catches and then sleeps 30s on — silently suspending stop-loss enforcement.
+        await conn.execute("PRAGMA busy_timeout=15000")
+        await conn.execute("PRAGMA synchronous=NORMAL")
 
     # ──────────────────────────────────────────────
     #  Initialization
@@ -146,14 +151,57 @@ class Database:
                     is_active BOOLEAN DEFAULT 1,
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 )""",
-                "ALTER TABLE managed_wallets ADD COLUMN trading_mode TEXT DEFAULT 'PAPER'"
+                "ALTER TABLE managed_wallets ADD COLUMN trading_mode TEXT DEFAULT 'PAPER'",
+
+                # ---- v3: realized-fill accounting, exit retry bookkeeping, audit ledger ----
+                # The old schema had no place to store what a swap ACTUALLY did, so every
+                # price/PnL figure was a model of the trade rather than the trade itself.
+                "ALTER TABLE paper_trades ADD COLUMN tokens_held_raw INTEGER DEFAULT 0",
+                "ALTER TABLE paper_trades ADD COLUMN usd_spent REAL DEFAULT 0",
+                "ALTER TABLE paper_trades ADD COLUMN usd_received REAL DEFAULT 0",
+                "ALTER TABLE paper_trades ADD COLUMN fees_sol REAL DEFAULT 0",
+                "ALTER TABLE paper_trades ADD COLUMN exit_attempts INTEGER DEFAULT 0",
+                "ALTER TABLE paper_trades ADD COLUMN last_exit_error TEXT",
+                "ALTER TABLE paper_trades ADD COLUMN highest_price REAL DEFAULT 0",
+                "ALTER TABLE paper_trades ADD COLUMN trader_handle TEXT",
+                # The whale's OWN position size, so a later sell alert can be judged as
+                # a full exit vs a small trim. Comparing their sell against OUR position
+                # size is meaningless: they trade in thousands, we trade in tens.
+                "ALTER TABLE paper_trades ADD COLUMN whale_entry_usd REAL DEFAULT 0",
+                "ALTER TABLE paper_trades ADD COLUMN needs_reconcile INTEGER DEFAULT 0",
+
+                # Append-only money ledger. Every credit/debit to the portfolio is
+                # recorded here, so a lost update becomes detectable instead of
+                # invisible — the previous design had no way to reconstruct anything.
+                """CREATE TABLE IF NOT EXISTS ledger (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    trade_id INTEGER,
+                    event TEXT NOT NULL,
+                    delta_usd REAL DEFAULT 0,
+                    balance_after REAL,
+                    detail TEXT,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )""",
+                "CREATE INDEX IF NOT EXISTS idx_ledger_trade ON ledger(trade_id)",
+                "CREATE INDEX IF NOT EXISTS idx_ledger_created ON ledger(created_at)",
+
+                # Bot-level runtime state (halt flag, counters) that must survive restarts.
+                """CREATE TABLE IF NOT EXISTS bot_state (
+                    key TEXT PRIMARY KEY,
+                    value TEXT,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )""",
+                "CREATE INDEX IF NOT EXISTS idx_trades_opened ON paper_trades(opened_at)",
             ]
             for mig in migrations:
                 try:
                     await conn.execute(mig)
                     await conn.commit()
-                except Exception:
-                    pass
+                except Exception as e:
+                    msg = str(e).lower()
+                    # "duplicate column" / "already exists" are the expected no-ops.
+                    if "duplicate column" not in msg and "already exists" not in msg:
+                        logger.warning("Migration skipped (%s): %s", mig.split("\n")[0][:60], e)
 
             logger.info("Database initialized successfully at %s", self.db_path)
 
@@ -437,21 +485,122 @@ class Database:
             return [dict(row) for row in rows]
 
     async def close_paper_trade(self, trade_id: int, exit_price: float, pnl_usd: float,
-                                 pnl_pct: float, status: str, exit_tx_hash: str = None) -> None:
-        """Close a paper/live trade with results."""
+                                 pnl_pct: float, status: str, exit_tx_hash: str = None,
+                                 usd_received: float = None, fees_sol: float = 0.0,
+                                 credit_balance: bool = True) -> dict | None:
+        """
+        Atomically settle a trade: close the row, credit the portfolio, recompute
+        lifetime stats and write a ledger entry — all in ONE transaction.
+
+        Returns the settlement dict, or None if the trade was not OPEN.
+
+        Two bugs are fixed by that return value and the `status = 'OPEN'` guard:
+          * double-credit race — the 5s position loop and a Telegram /close could both
+            settle the same trade and credit the portfolio twice. Now the second caller
+            sees None and does nothing.
+          * the old code credited the balance from a separate read-modify-write in
+            Python, so a concurrent write could silently lose the update.
+
+        `usd_received` is the REALIZED proceeds from the on-chain sell. When present it
+        is the source of truth for the credit; otherwise we fall back to the modelled
+        position_size + pnl (paper mode).
+        """
         async with self._connect() as conn:
             await self._setup_conn(conn)
-            await conn.execute(
-                """UPDATE paper_trades
-                   SET exit_price = ?, pnl_usd = ?, pnl_pct = ?, status = ?,
-                       exit_tx_hash = ?, closed_at = CURRENT_TIMESTAMP
-                   WHERE id = ?""",
-                (exit_price, pnl_usd, pnl_pct, status, exit_tx_hash, trade_id)
-            )
-            await conn.commit()
-            logger.info("Closed trade #%d: status=%s, PnL=$%.2f (%.2f%%)%s",
-                        trade_id, status, pnl_usd, pnl_pct,
-                        f", exit_tx={exit_tx_hash[:12]}..." if exit_tx_hash else "")
+            await conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = await conn.execute(
+                    "SELECT * FROM paper_trades WHERE id = ? AND status = 'OPEN'", (trade_id,)
+                )
+                row = await cur.fetchone()
+                if not row:
+                    await conn.execute("ROLLBACK")
+                    logger.info("close_paper_trade: trade #%d is not OPEN — ignoring duplicate settle",
+                                trade_id)
+                    return None
+                trade = dict(row)
+
+                await conn.execute(
+                    """UPDATE paper_trades
+                       SET exit_price = ?, pnl_usd = ?, pnl_pct = ?, status = ?,
+                           exit_tx_hash = ?, usd_received = ?,
+                           fees_sol = COALESCE(fees_sol, 0) + ?,
+                           tokens_held = 0, tokens_held_raw = 0,
+                           closed_at = CURRENT_TIMESTAMP
+                       WHERE id = ?""",
+                    (exit_price, pnl_usd, pnl_pct, status, exit_tx_hash,
+                     usd_received if usd_received is not None else 0.0,
+                     fees_sol or 0.0, trade_id),
+                )
+
+                position_size = float(trade.get("position_size_usd") or 0.0)
+                if usd_received is not None:
+                    credit = float(usd_received)
+                else:
+                    credit = position_size + float(pnl_usd or 0.0)
+
+                balance_after = None
+                if credit_balance:
+                    await conn.execute(
+                        """UPDATE portfolio SET current_balance = current_balance + ?,
+                                                updated_at = CURRENT_TIMESTAMP
+                           WHERE id = (SELECT MAX(id) FROM portfolio)""",
+                        (credit,),
+                    )
+
+                # Recompute lifetime stats over ALL closed trades (no LIMIT — the old
+                # code used limit=1000, which turns lifetime totals into a rolling
+                # window that shrinks as old wins age out) and INCLUDE partial_pnl_usd,
+                # which the old recompute dropped, erasing every scale-out profit.
+                cur = await conn.execute(
+                    """SELECT COUNT(*) AS n,
+                              COALESCE(SUM(CASE WHEN (COALESCE(pnl_usd,0) + COALESCE(partial_pnl_usd,0)) > 0
+                                                THEN 1 ELSE 0 END), 0) AS wins,
+                              COALESCE(SUM(COALESCE(pnl_usd,0) + COALESCE(partial_pnl_usd,0)), 0) AS pnl
+                       FROM paper_trades WHERE status != 'OPEN'"""
+                )
+                st = dict(await cur.fetchone())
+
+                cur = await conn.execute(
+                    "SELECT id, initial_balance, current_balance FROM portfolio ORDER BY id DESC LIMIT 1"
+                )
+                p = await cur.fetchone()
+                if p:
+                    p = dict(p)
+                    balance_after = p["current_balance"]
+                    initial = p["initial_balance"] or 0.0
+                    total_pnl = st["pnl"] or 0.0
+                    await conn.execute(
+                        """UPDATE portfolio
+                           SET total_trades = ?, winning_trades = ?, total_pnl_usd = ?,
+                               total_pnl_pct = ?, updated_at = CURRENT_TIMESTAMP
+                           WHERE id = ?""",
+                        (st["n"], st["wins"], total_pnl,
+                         (total_pnl / initial * 100) if initial > 0 else 0.0, p["id"]),
+                    )
+
+                await conn.execute(
+                    """INSERT INTO ledger (trade_id, event, delta_usd, balance_after, detail)
+                       VALUES (?, ?, ?, ?, ?)""",
+                    (trade_id, f"CLOSE_{status}", credit if credit_balance else 0.0, balance_after,
+                     (f"{trade.get('token_symbol')} size=${position_size:.4f} "
+                      f"pnl=${float(pnl_usd or 0):.4f} ({float(pnl_pct or 0):.2f}%) "
+                      f"realized=${usd_received if usd_received is not None else float('nan'):.4f} "
+                      f"tx={exit_tx_hash or '-'}")),
+                )
+
+                await conn.execute("COMMIT")
+            except Exception:
+                try:
+                    await conn.execute("ROLLBACK")
+                except Exception:
+                    pass
+                raise
+
+        logger.info("Closed trade #%d: status=%s, PnL=$%.4f (%.2f%%) credited=$%.4f%s",
+                    trade_id, status, pnl_usd or 0.0, pnl_pct or 0.0, credit,
+                    f", exit_tx={exit_tx_hash[:12]}..." if exit_tx_hash else "")
+        return {"trade": trade, "credited_usd": credit, "balance_after": balance_after}
 
     # ──────────────────────────────────────────────
     #  Portfolio
@@ -476,12 +625,34 @@ class Database:
 
         async with self._connect() as conn:
             await self._setup_conn(conn)
-            await conn.execute(
-                """INSERT INTO portfolio (initial_balance, current_balance)
-                   VALUES (?, ?)""",
-                (initial_balance, initial_balance)
-            )
-            await conn.commit()
+            await conn.execute("BEGIN IMMEDIATE")
+            try:
+                # Re-check inside the transaction: two processes racing startup (which
+                # has demonstrably happened here — see the 409 getUpdates Conflict)
+                # could otherwise both insert, and a second portfolio row would be
+                # credited by scale-outs while reads only ever saw the newest.
+                cur = await conn.execute("SELECT COUNT(*) AS n FROM portfolio")
+                if int(dict(await cur.fetchone())["n"]) > 0:
+                    await conn.execute("ROLLBACK")
+                    return
+                await conn.execute(
+                    """INSERT INTO portfolio (initial_balance, current_balance)
+                       VALUES (?, ?)""",
+                    (initial_balance, initial_balance)
+                )
+                await conn.execute(
+                    """INSERT INTO ledger (event, delta_usd, balance_after, detail)
+                       VALUES ('INIT', ?, ?, 'portfolio created')""",
+                    (initial_balance, initial_balance),
+                )
+                await conn.execute("COMMIT")
+                logger.info("Portfolio initialized at $%.2f", initial_balance)
+            except Exception:
+                try:
+                    await conn.execute("ROLLBACK")
+                except Exception:
+                    pass
+                raise
             logger.info("Portfolio initialized with $%.2f", initial_balance)
 
     async def update_portfolio(self, current_balance: float, total_trades: int,
@@ -786,33 +957,397 @@ class Database:
                 "size_multiplier": multiplier
             }
 
-    async def record_partial_scale_out(self, trade_id: int, partial_pnl_usd: float, new_size_usd: float, new_sl: float, scale_stage: int = 1):
-        """Update a trade when a tiered scale-out (TP1 or TP2) is executed."""
+    async def record_partial_scale_out(self, trade_id: int, partial_pnl_usd: float,
+                                        new_size_usd: float, new_sl: float, scale_stage: int = 1,
+                                        usd_received: float = None, tokens_remaining_raw: int = None,
+                                        fees_sol: float = 0.0, exit_tx: str = None) -> dict | None:
+        """
+        Book a tiered scale-out (TP1/TP2) atomically.
+
+        Fixes vs the old version:
+          * the portfolio UPDATE had NO `WHERE id`, so a duplicate portfolio row would
+            be credited twice,
+          * it incremented `total_pnl_usd` directly, which the next close then
+            overwrote with a sum that excluded partial_pnl_usd — silently erasing every
+            scale-out profit from reported PnL. Stats are now recomputed one way only.
+          * the credit is derived from REALIZED proceeds when available, not from a
+            price-model estimate.
+          * guarded on stage so a retry cannot book the same tier twice.
+        """
         async with self._connect() as conn:
             await self._setup_conn(conn)
-            # Find previous position size to release principal back to available balance
-            cursor = await conn.execute("SELECT position_size_usd FROM paper_trades WHERE id = ?", (trade_id,))
-            row = await cursor.fetchone()
-            prev_size = row["position_size_usd"] if row else new_size_usd
-            principal_released = max(0.0, prev_size - new_size_usd)
-            total_returned = principal_released + partial_pnl_usd
+            await conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = await conn.execute(
+                    """SELECT position_size_usd, token_symbol, is_scaled_out
+                       FROM paper_trades
+                       WHERE id = ? AND status = 'OPEN' AND COALESCE(is_scaled_out, 0) < ?""",
+                    (trade_id, scale_stage),
+                )
+                row = await cur.fetchone()
+                if not row:
+                    await conn.execute("ROLLBACK")
+                    logger.info("record_partial_scale_out: trade #%d already at/past stage %d — skipping",
+                                trade_id, scale_stage)
+                    return None
 
+                prev_size = float(row["position_size_usd"] or 0.0)
+                principal_released = max(0.0, prev_size - new_size_usd)
+                credit = float(usd_received) if usd_received is not None else (
+                    principal_released + float(partial_pnl_usd or 0.0)
+                )
+
+                # MAX() so a scale-out can never ratchet the stop DOWN, even if a caller
+                # passes a lower value than the trailing stop already reached.
+                await conn.execute(
+                    """UPDATE paper_trades
+                       SET position_size_usd = ?,
+                           stop_loss_price = MAX(COALESCE(stop_loss_price, 0), ?),
+                           is_scaled_out = ?,
+                           partial_pnl_usd = COALESCE(partial_pnl_usd, 0) + ?,
+                           usd_received = COALESCE(usd_received, 0) + ?,
+                           fees_sol = COALESCE(fees_sol, 0) + ?,
+                           tokens_held_raw = COALESCE(?, tokens_held_raw),
+                           exit_tx_hash = COALESCE(?, exit_tx_hash)
+                       WHERE id = ?""",
+                    (new_size_usd, new_sl, scale_stage, partial_pnl_usd or 0.0,
+                     credit if usd_received is not None else 0.0, fees_sol or 0.0,
+                     tokens_remaining_raw, exit_tx, trade_id),
+                )
+
+                await conn.execute(
+                    """UPDATE portfolio SET current_balance = current_balance + ?,
+                                            updated_at = CURRENT_TIMESTAMP
+                       WHERE id = (SELECT MAX(id) FROM portfolio)""",
+                    (credit,),
+                )
+
+                cur = await conn.execute(
+                    "SELECT current_balance FROM portfolio ORDER BY id DESC LIMIT 1"
+                )
+                br = await cur.fetchone()
+                balance_after = br["current_balance"] if br else None
+
+                await conn.execute(
+                    """INSERT INTO ledger (trade_id, event, delta_usd, balance_after, detail)
+                       VALUES (?, ?, ?, ?, ?)""",
+                    (trade_id, f"SCALE_OUT_TP{scale_stage}", credit, balance_after,
+                     (f"{row['token_symbol']} released=${principal_released:.4f} "
+                      f"profit=${float(partial_pnl_usd or 0):.4f} "
+                      f"remaining=${new_size_usd:.4f} newSL={new_sl:.10f} tx={exit_tx or '-'}")),
+                )
+
+                await conn.execute("COMMIT")
+                return {"credited_usd": credit, "balance_after": balance_after}
+            except Exception:
+                try:
+                    await conn.execute("ROLLBACK")
+                except Exception:
+                    pass
+                raise
+
+    # ──────────────────────────────────────────────
+    #  Atomic money primitives + runtime state  (v3)
+    # ──────────────────────────────────────────────
+
+    async def debit_for_open(self, amount_usd: float, trade_id: int = None,
+                             detail: str = "") -> dict:
+        """
+        Atomically reserve capital for a new position.
+
+        The old code did get_portfolio() -> subtract in Python -> update_portfolio(),
+        across two separate connections. Under the 5s/180s/websocket/Telegram writers
+        that is a classic lost update: a concurrent close could erase the debit
+        entirely. It also never checked that the balance could cover the position, so
+        current_balance could go negative.
+
+        Returns {"ok": bool, "balance_after": float, "error": str|None}.
+        """
+        async with self._connect() as conn:
+            await self._setup_conn(conn)
+            await conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = await conn.execute(
+                    "SELECT id, current_balance FROM portfolio ORDER BY id DESC LIMIT 1"
+                )
+                row = await cur.fetchone()
+                if not row:
+                    await conn.execute("ROLLBACK")
+                    return {"ok": False, "balance_after": 0.0, "error": "Portfolio not initialized"}
+
+                pid, balance = row["id"], float(row["current_balance"] or 0.0)
+                if amount_usd <= 0:
+                    await conn.execute("ROLLBACK")
+                    return {"ok": False, "balance_after": balance, "error": "Non-positive position size"}
+                if amount_usd > balance:
+                    await conn.execute("ROLLBACK")
+                    return {
+                        "ok": False, "balance_after": balance,
+                        "error": (f"Insufficient book balance: need ${amount_usd:.2f}, "
+                                  f"have ${balance:.2f}"),
+                    }
+
+                await conn.execute(
+                    """UPDATE portfolio SET current_balance = current_balance - ?,
+                                            updated_at = CURRENT_TIMESTAMP
+                       WHERE id = ?""",
+                    (amount_usd, pid),
+                )
+                new_balance = balance - amount_usd
+                await conn.execute(
+                    """INSERT INTO ledger (trade_id, event, delta_usd, balance_after, detail)
+                       VALUES (?, 'OPEN', ?, ?, ?)""",
+                    (trade_id, -amount_usd, new_balance, detail),
+                )
+                await conn.execute("COMMIT")
+                return {"ok": True, "balance_after": new_balance, "error": None}
+            except Exception:
+                try:
+                    await conn.execute("ROLLBACK")
+                except Exception:
+                    pass
+                raise
+
+    async def credit_balance(self, amount_usd: float, event: str, trade_id: int = None,
+                             detail: str = "") -> float | None:
+        """Atomic credit (refunds, reconciliation adjustments, gas conversions)."""
+        async with self._connect() as conn:
+            await self._setup_conn(conn)
             await conn.execute(
-                """UPDATE paper_trades
-                   SET position_size_usd = ?, stop_loss_price = ?, is_scaled_out = ?,
-                       partial_pnl_usd = COALESCE(partial_pnl_usd, 0) + ?
-                   WHERE id = ?""",
-                (new_size_usd, new_sl, scale_stage, partial_pnl_usd, trade_id)
+                """UPDATE portfolio SET current_balance = current_balance + ?,
+                                        updated_at = CURRENT_TIMESTAMP
+                   WHERE id = (SELECT MAX(id) FROM portfolio)""",
+                (amount_usd,),
             )
-            # Credit the returned principal + partial profit to portfolio
+            cur = await conn.execute("SELECT current_balance FROM portfolio ORDER BY id DESC LIMIT 1")
+            row = await cur.fetchone()
+            bal = row["current_balance"] if row else None
             await conn.execute(
-                """UPDATE portfolio
-                   SET current_balance = current_balance + ?,
-                       total_pnl_usd = total_pnl_usd + ?,
-                       updated_at = CURRENT_TIMESTAMP""",
-                (total_returned, partial_pnl_usd)
+                """INSERT INTO ledger (trade_id, event, delta_usd, balance_after, detail)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (trade_id, event, amount_usd, bal, detail),
             )
             await conn.commit()
+            return bal
+
+    async def set_portfolio_balance(self, balance: float, reason: str) -> None:
+        """
+        Hard-set the book balance. Used ONLY by reconciliation when the on-chain
+        wallet is the authority. Always leaves a ledger trail.
+        """
+        async with self._connect() as conn:
+            await self._setup_conn(conn)
+            cur = await conn.execute("SELECT id, current_balance FROM portfolio ORDER BY id DESC LIMIT 1")
+            row = await cur.fetchone()
+            if not row:
+                return
+            delta = balance - float(row["current_balance"] or 0.0)
+            await conn.execute(
+                "UPDATE portfolio SET current_balance = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (balance, row["id"]),
+            )
+            await conn.execute(
+                """INSERT INTO ledger (event, delta_usd, balance_after, detail)
+                   VALUES ('RECONCILE', ?, ?, ?)""",
+                (delta, balance, reason),
+            )
+            await conn.commit()
+            logger.warning("RECONCILE: book balance set to $%.4f (delta $%+.4f) — %s",
+                           balance, delta, reason)
+
+    async def record_fill(self, trade_id: int, entry_price: float, tokens_held: float,
+                          tokens_held_raw: int, usd_spent: float, tx_hash: str = None,
+                          fees_sol: float = 0.0) -> None:
+        """Write back what the buy ACTUALLY filled at, replacing the modelled entry."""
+        async with self._connect() as conn:
+            await self._setup_conn(conn)
+            await conn.execute(
+                """UPDATE paper_trades
+                   SET entry_price = ?, tokens_held = ?, tokens_held_raw = ?, usd_spent = ?,
+                       tx_hash = COALESCE(?, tx_hash), fees_sol = COALESCE(fees_sol, 0) + ?,
+                       highest_price = ?
+                   WHERE id = ?""",
+                (entry_price, tokens_held, tokens_held_raw, usd_spent, tx_hash,
+                 fees_sol or 0.0, entry_price, trade_id),
+            )
+            await conn.commit()
+
+    async def set_trade_handle(self, trade_id: int, handle: str,
+                               whale_entry_usd: float = 0.0) -> None:
+        """
+        Record which whale this trade copied and how big THEIR position was.
+
+        The whale's own size is what makes a later sell alert interpretable: selling
+        $500 out of a $100k position is a trim, out of a $600 position it is an exit.
+        """
+        async with self._connect() as conn:
+            await self._setup_conn(conn)
+            await conn.execute(
+                """UPDATE paper_trades
+                   SET trader_handle = ?, whale_entry_usd = ?
+                   WHERE id = ?""",
+                (handle, float(whale_entry_usd or 0.0), trade_id),
+            )
+            await conn.commit()
+
+    async def update_stop_loss(self, trade_id: int, new_sl: float,
+                               highest_price: float = None) -> None:
+        """
+        Persist a trailing-stop ratchet.
+
+        The old code only mutated the in-memory dict, so every restart reset the trail
+        to the entry price — handing back all locked-in gains. `highest_price` is stored
+        too so the ratchet itself survives a restart.
+        """
+        async with self._connect() as conn:
+            await self._setup_conn(conn)
+            if highest_price is None:
+                await conn.execute(
+                    "UPDATE paper_trades SET stop_loss_price = ? WHERE id = ? AND status = 'OPEN'",
+                    (new_sl, trade_id),
+                )
+            else:
+                await conn.execute(
+                    """UPDATE paper_trades
+                       SET stop_loss_price = ?, highest_price = MAX(COALESCE(highest_price, 0), ?)
+                       WHERE id = ? AND status = 'OPEN'""",
+                    (new_sl, highest_price, trade_id),
+                )
+            await conn.commit()
+
+    async def update_highest_price(self, trade_id: int, price: float) -> None:
+        async with self._connect() as conn:
+            await self._setup_conn(conn)
+            await conn.execute(
+                """UPDATE paper_trades SET highest_price = MAX(COALESCE(highest_price, 0), ?)
+                   WHERE id = ? AND status = 'OPEN'""",
+                (price, trade_id),
+            )
+            await conn.commit()
+
+    async def record_exit_failure(self, trade_id: int, error: str) -> int:
+        """
+        Count consecutive exit failures so a permanently unsellable token cannot pin a
+        position slot forever while the 5s loop retries it in silence.
+        Returns the new attempt count.
+        """
+        async with self._connect() as conn:
+            await self._setup_conn(conn)
+            await conn.execute(
+                """UPDATE paper_trades
+                   SET exit_attempts = COALESCE(exit_attempts, 0) + 1, last_exit_error = ?
+                   WHERE id = ?""",
+                (str(error)[:500], trade_id),
+            )
+            await conn.commit()
+            cur = await conn.execute("SELECT exit_attempts FROM paper_trades WHERE id = ?", (trade_id,))
+            row = await cur.fetchone()
+            return int(row["exit_attempts"] or 0) if row else 0
+
+    async def reset_exit_failures(self, trade_id: int) -> None:
+        async with self._connect() as conn:
+            await self._setup_conn(conn)
+            await conn.execute(
+                "UPDATE paper_trades SET exit_attempts = 0, last_exit_error = NULL WHERE id = ?",
+                (trade_id,),
+            )
+            await conn.commit()
+
+    async def mark_needs_reconcile(self, trade_id: int, flag: bool = True,
+                                   note: str = "") -> None:
+        async with self._connect() as conn:
+            await self._setup_conn(conn)
+            await conn.execute(
+                "UPDATE paper_trades SET needs_reconcile = ?, last_exit_error = COALESCE(?, last_exit_error) WHERE id = ?",
+                (1 if flag else 0, note[:500] or None, trade_id),
+            )
+            await conn.commit()
+
+    # ---- Runtime state (survives restarts; the halt flag lives here) ----
+
+    async def set_state(self, key: str, value: str) -> None:
+        async with self._connect() as conn:
+            await self._setup_conn(conn)
+            await conn.execute(
+                """INSERT INTO bot_state (key, value, updated_at)
+                   VALUES (?, ?, CURRENT_TIMESTAMP)
+                   ON CONFLICT(key) DO UPDATE SET value = excluded.value,
+                                                  updated_at = CURRENT_TIMESTAMP""",
+                (key, str(value)),
+            )
+            await conn.commit()
+
+    async def get_state(self, key: str, default: str = None) -> str | None:
+        async with self._connect() as conn:
+            await self._setup_conn(conn)
+            cur = await conn.execute("SELECT value FROM bot_state WHERE key = ?", (key,))
+            row = await cur.fetchone()
+            return row["value"] if row else default
+
+    async def is_halted(self) -> bool:
+        return (await self.get_state("halted", "0")) == "1"
+
+    async def set_halted(self, halted: bool, reason: str = "") -> None:
+        await self.set_state("halted", "1" if halted else "0")
+        await self.set_state("halt_reason", reason)
+        async with self._connect() as conn:
+            await self._setup_conn(conn)
+            await conn.execute(
+                "INSERT INTO ledger (event, delta_usd, detail) VALUES (?, 0, ?)",
+                ("HALT" if halted else "RESUME", reason),
+            )
+            await conn.commit()
+
+    # ---- Honest performance reporting ----
+
+    async def get_realized_performance(self) -> dict:
+        """
+        The honest scoreboard: realized PnL including scale-out profits AND network
+        fees, plus how much of it was actually executed on chain vs simulated.
+        This is the number to judge the strategy by.
+        """
+        async with self._connect() as conn:
+            await self._setup_conn(conn)
+            cur = await conn.execute(
+                """SELECT
+                     COUNT(*) AS closed,
+                     COALESCE(SUM(COALESCE(pnl_usd,0) + COALESCE(partial_pnl_usd,0)), 0) AS gross_pnl,
+                     COALESCE(SUM(COALESCE(fees_sol,0)), 0) AS fees_sol,
+                     COALESCE(SUM(CASE WHEN (COALESCE(pnl_usd,0)+COALESCE(partial_pnl_usd,0)) > 0
+                                       THEN 1 ELSE 0 END), 0) AS wins,
+                     COALESCE(SUM(CASE WHEN is_live = 1 THEN 1 ELSE 0 END), 0) AS live_trades,
+                     COALESCE(SUM(CASE WHEN is_live = 1
+                                       THEN COALESCE(pnl_usd,0)+COALESCE(partial_pnl_usd,0)
+                                       ELSE 0 END), 0) AS live_pnl,
+                     COALESCE(SUM(CASE WHEN is_live = 1 THEN COALESCE(usd_spent,0) ELSE 0 END), 0) AS live_spent,
+                     COALESCE(SUM(CASE WHEN is_live = 1 THEN COALESCE(usd_received,0) ELSE 0 END), 0) AS live_received
+                   FROM paper_trades WHERE status != 'OPEN'"""
+            )
+            s = dict(await cur.fetchone())
+
+            cur = await conn.execute(
+                "SELECT COUNT(*) AS n FROM paper_trades WHERE status = 'OPEN'"
+            )
+            s["open_trades"] = int(dict(await cur.fetchone())["n"])
+
+            cur = await conn.execute(
+                "SELECT COUNT(*) AS n FROM paper_trades WHERE COALESCE(needs_reconcile,0) = 1"
+            )
+            s["needs_reconcile"] = int(dict(await cur.fetchone())["n"])
+
+        closed = s["closed"] or 0
+        s["win_rate"] = (s["wins"] / closed * 100) if closed else 0.0
+        # The truest figure available: real dollars out vs real dollars back in.
+        s["live_realized_usd"] = (s["live_received"] or 0.0) - (s["live_spent"] or 0.0)
+        return s
+
+    async def get_ledger(self, limit: int = 50) -> list[dict]:
+        async with self._connect() as conn:
+            await self._setup_conn(conn)
+            cur = await conn.execute(
+                "SELECT * FROM ledger ORDER BY id DESC LIMIT ?", (limit,)
+            )
+            return [dict(r) for r in await cur.fetchall()]
 
     # ──────────────────────────────────────────────
     #  Multi-Wallet Management (For Friend & VIP Clients)
@@ -820,16 +1355,45 @@ class Database:
 
     async def add_managed_wallet(self, owner_name: str, chain: str, address: str,
                                  private_key: str = "", allocated_capital: float = 50.0) -> int:
-        """Add a secondary wallet for multi-account mirror trading."""
+        """
+        Add a wallet for tracking.
+
+        SECURITY: the `private_key` argument is accepted for call-site compatibility but
+        is deliberately NEVER persisted. The old code wrote the live 88-char base58
+        secret into this table in cleartext on every startup, so any DB copy, backup,
+        Render shell session or added /health field would have leaked the wallet.
+        The signing key now lives only in the process environment.
+        """
+        if private_key:
+            logger.warning(
+                "add_managed_wallet: refusing to persist a private key for '%s' "
+                "(keys belong in env only)", owner_name,
+            )
         async with self._connect() as conn:
             await self._setup_conn(conn)
             cursor = await conn.execute(
                 """INSERT INTO managed_wallets (owner_name, chain, address, private_key, allocated_capital, is_active)
-                   VALUES (?, ?, ?, ?, ?, 1)""",
-                (owner_name, chain.lower(), address, private_key, allocated_capital)
+                   VALUES (?, ?, ?, '', ?, 1)""",
+                (owner_name, chain.lower(), address, allocated_capital)
             )
             await conn.commit()
             return cursor.lastrowid
+
+    async def purge_stored_private_keys(self) -> int:
+        """
+        Scrub any private key previously written to the DB by older versions.
+        Called on every startup so an existing deployment self-heals.
+        """
+        async with self._connect() as conn:
+            await self._setup_conn(conn)
+            cur = await conn.execute(
+                "UPDATE managed_wallets SET private_key = '' WHERE COALESCE(private_key, '') != ''"
+            )
+            await conn.commit()
+            n = cur.rowcount or 0
+            if n:
+                logger.warning("SECURITY: scrubbed %d plaintext private key(s) from managed_wallets", n)
+            return n
 
     async def update_wallet_capital(self, wallet_id: int, new_capital: float) -> bool:
         """Update allocated capital for a managed wallet."""
@@ -901,16 +1465,12 @@ class Database:
                 (query_clean,)
             )
             row = await cursor.fetchone()
-            if row:
-                return dict(row)
-
-            # Substring match by owner name
-            cursor = await conn.execute(
-                "SELECT * FROM managed_wallets WHERE LOWER(owner_name) LIKE LOWER(?) LIMIT 1",
-                (f"%{query_clean}%",)
-            )
-            row = await cursor.fetchone()
             return dict(row) if row else None
+
+            # NOTE: the substring LIKE fallback that used to live here was removed.
+            # Combined with an unauthenticated /addwallet it let anyone register a
+            # one-character wallet name that would then capture the name resolution
+            # used by /withdraw's argument parsing. Exact match or ID only.
 
     async def get_wallet_trades(self, wallet_id: int, limit: int = 50) -> list[dict]:
         """Get recent trades for a specific managed wallet."""

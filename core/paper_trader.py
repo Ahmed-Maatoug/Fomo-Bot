@@ -1,114 +1,225 @@
 """
-FOMO Copy Trading Bot — Paper Trader
-Simulates trades with:
-- Realistic slippage (0.5-1.5%)
-- Trailing stop losses (lock in profits)
-- Time-based position expiry (6h default)
-- Proper portfolio tracking
+FOMO Copy Trading Bot — Trade Engine (paper AND live)
+
+This module used to be called "PaperTrader" while executing real money, and that
+abstraction leak was the root cause of most of the money bugs. It is now explicitly a
+TradeEngine with two modes, and the live path never models anything it can measure.
+
+What changed, and why each one cost real money before:
+
+  * REALIZED ENTRY. The old code applied `random.uniform(0.5, 1.5)%` synthetic slippage
+    to LIVE fills and stored that as the entry price. SL/TP were therefore anchored to a
+    random number. The entry price now comes from the on-chain fill (usd_spent / tokens).
+
+  * REALIZED EXIT. Stop-loss PnL was computed at `stop_loss_price` rather than the fill,
+    which is why every historical stop shows exactly -10.00% and every TP exactly
+    +35.00%. PnL now comes from USDC actually received.
+
+  * PERSISTED TRAIL. The trailing ratchet lived only in a dict, so every restart reset
+    it to entry and handed back locked-in gains. It is now written to the DB.
+
+  * LADDER ORDERING. Trailing activated at +10% while TP1 was at +20%, and the SL check
+    ran first — so any 5% retrace closed 100% of the position before TP1 could ever
+    fire (0 of 26 historical trades ever scaled out). The trail now engages only after
+    TP1 has banked, so the ladder works as designed.
+
+  * EXACT SELL AMOUNTS. Scale-outs applied a ratio to the live wallet balance. One
+    second after TP1 the RPC still returned the pre-TP1 balance, so TP2 sold 50% of the
+    ORIGINAL position and the final exit then failed with slippage error 6024, stranding
+    the remainder. Sells now use exact base-unit amounts tracked in the DB.
+
+  * BOUNDED EXIT RETRIES. A failing exit retried every 5 seconds forever with no counter
+    and no alert, pinning a position slot. Failures are now counted, escalated, and
+    surfaced to Telegram.
 """
 
 import logging
 import random
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timedelta, timezone
 
-from database.db import Database
-from core.market_data import MarketData
 from config import settings
+from core.market_data import MarketData
+from database.db import Database
 
 logger = logging.getLogger(__name__)
 
+# A position whose exit has failed this many times is escalated to the operator
+# instead of being retried silently forever.
+MAX_EXIT_ATTEMPTS_BEFORE_ALERT = 5
+MAX_EXIT_ATTEMPTS_BEFORE_GIVEUP = 40
 
-class PaperTrader:
-    """Paper and Live trading engine with professional-grade risk management."""
+
+class TradeEngine:
+    """Position lifecycle for both paper and live trading."""
 
     def __init__(self, db: Database, market_data: MarketData, solana_trader=None):
         self.db = db
         self.market_data = market_data
         self.solana_trader = solana_trader
-        # Track highest prices for trailing stops: {trade_id: highest_price}
-        self._highest_prices = {}
-        # Track scaled-out stages (TP1, TP2): {trade_id: stage_int}
-        self._trade_tp_stages = {}
         self.on_event_callback = None
+        self._alerted_exits = set()
+
+    # ──────────────────────────────────────────────
+    #  Helpers
+    # ──────────────────────────────────────────────
+
+    def _live_enabled(self, chain: str) -> bool:
+        return (
+            settings.TRADING_MODE == "LIVE"
+            and (chain or "").lower() == "solana"
+            and self.solana_trader is not None
+            and bool(settings.SOLANA_PRIVATE_KEY)
+        )
+
+    async def _notify(self, payload: dict):
+        if not self.on_event_callback:
+            return
+        try:
+            await self.on_event_callback(payload)
+        except Exception as e:
+            logger.error("Notification error: %s", e)
+
+    @staticmethod
+    def _parse_ts(value) -> datetime | None:
+        if not value:
+            return None
+        if isinstance(value, datetime):
+            return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+        try:
+            dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        except ValueError:
+            try:
+                dt = datetime.strptime(str(value), "%Y-%m-%d %H:%M:%S")
+            except Exception:
+                return None
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+    # ──────────────────────────────────────────────
+    #  Open
+    # ──────────────────────────────────────────────
 
     async def open_position(self, signal_id: int, trader_id: int, token_address: str,
                              token_symbol: str, chain: str, entry_price: float,
                              position_size_usd: float, stop_loss_price: float,
-                             take_profit_price: float) -> int:
+                             take_profit_price: float, trader_handle: str = None,
+                             whale_entry_usd: float = 0.0) -> int:
         """
-        Open a paper trade with realistic slippage.
-        Returns the trade ID.
+        Open a position. Returns the trade id, or 0 if nothing was opened.
+
+        Capital is reserved BEFORE the swap and refunded if the swap fails, so the book
+        can never drift from reality because of a failed entry. For live trades the row
+        is written with the REALIZED fill, and SL/TP are derived from that fill rather
+        than from the pre-trade quote.
         """
-        # Apply realistic slippage (0.5-1.5% worse entry for buys)
-        slippage_pct = random.uniform(0.5, 1.5) / 100
-        slipped_entry = entry_price * (1 + slippage_pct)
+        live = self._live_enabled(chain)
 
-        # Adjust SL and TP for slipped entry (maintain the same % distances)
-        sl_distance_pct = (entry_price - stop_loss_price) / entry_price
-        tp_distance_pct = (take_profit_price - entry_price) / entry_price
-        adjusted_sl = slipped_entry * (1 - sl_distance_pct)
-        adjusted_tp = slipped_entry * (1 + tp_distance_pct)
+        # Risk distances are expressed relative to the quoted price; we re-apply the
+        # same distances to whatever price we actually fill at.
+        sl_distance_pct = (entry_price - stop_loss_price) / entry_price if entry_price > 0 else 0.0
+        tp_distance_pct = (take_profit_price - entry_price) / entry_price if entry_price > 0 else 0.0
 
-        logger.info(
-            "OPEN: %s | Entry: $%.10f (slipped %.2f%%) | Size: $%.2f | SL: $%.10f | TP: $%.10f",
-            token_symbol, slipped_entry, slippage_pct * 100, position_size_usd,
-            adjusted_sl, adjusted_tp
+        # 1. Reserve capital atomically (guards against over-spend and lost updates)
+        reserve = await self.db.debit_for_open(
+            position_size_usd, None, f"reserve {token_symbol} ({'LIVE' if live else 'PAPER'})"
         )
+        if not reserve.get("ok"):
+            logger.warning("OPEN REJECTED %s: %s", token_symbol, reserve.get("error"))
+            return 0
 
-        # Check if LIVE trading is active
-        is_live = False
-        tx_hash = None
+        fill_price = entry_price
         tokens_held = 0.0
+        tokens_held_raw = 0
+        usd_spent = position_size_usd
+        tx_hash = None
+        fees_sol = 0.0
 
-        if (settings.TRADING_MODE == "LIVE" and 
-            chain.lower() == "solana" and 
-            self.solana_trader and 
-            settings.SOLANA_PRIVATE_KEY):
+        if live:
             try:
-                # Estimate SOL amount
-                sol_price = 117.0
-                try:
-                    sol_data = await self.market_data.get_token_price("So11111111111111111111111111111111111111112", "solana")
-                    if sol_data and sol_data.get("price_usd", 0) > 0:
-                        sol_price = sol_data["price_usd"]
-                except Exception:
-                    pass
-
-                logger.info("Executing LIVE ON-CHAIN BUY: Spending $%.2f on %s via Jupiter...",
-                            position_size_usd, token_symbol)
-
-                buy_res = await self.solana_trader.buy_token(
+                sol_price = await self.market_data.get_sol_price_usd()
+                logger.info("Executing LIVE BUY: $%.2f of %s", position_size_usd, token_symbol)
+                buy = await self.solana_trader.buy_token(
                     private_key_b58=settings.SOLANA_PRIVATE_KEY,
                     token_mint=token_address,
                     amount_usd=position_size_usd,
-                    slippage_bps=300,
-                    sol_price=sol_price
+                    slippage_bps=settings.ENTRY_SLIPPAGE_BPS,
+                    sol_price=sol_price,
                 )
-
-                if buy_res.get("success"):
-                    is_live = True
-                    tx_hash = buy_res.get("signature")
-                    tokens_held = float(buy_res.get("estimated_tokens", 0) or 0)
-                    used_curr = buy_res.get("currency_used", "SOL")
-                    logger.info("⚡ LIVE BUY SUCCESS via %s! Signature: %s", used_curr, tx_hash)
-                else:
-                    logger.error("Live buy failed on Jupiter: %s. Aborting trade.", buy_res.get("error"))
-                    if self.on_event_callback:
-                        try:
-                            await self.on_event_callback({
-                                "action": "LIVE_ERROR",
-                                "token_symbol": token_symbol,
-                                "details": f"Live swap failed: {buy_res.get('error')}. Funds preserved safely."
-                            })
-                        except Exception:
-                            pass
-                    return 0
             except Exception as e:
-                logger.error("Live buy exception: %s", e, exc_info=True)
+                logger.error("Live buy exception for %s: %s", token_symbol, e, exc_info=True)
+                buy = {"success": False, "error": str(e)}
+
+            if not buy.get("success"):
+                # Refund the reservation — the money never left the wallet.
+                await self.db.credit_balance(
+                    position_size_usd, "OPEN_FAILED_REFUND", None,
+                    f"{token_symbol}: {str(buy.get('error'))[:200]}",
+                )
+                logger.error("LIVE BUY FAILED for %s: %s", token_symbol, buy.get("error"))
+                await self._notify({
+                    "action": "LIVE_ERROR",
+                    "token_symbol": token_symbol,
+                    "details": (
+                        f"Live buy failed — no funds moved, ${position_size_usd:.2f} returned "
+                        f"to the book.\n\n{buy.get('error')}"
+                    ),
+                })
+                if buy.get("gas_blocked"):
+                    await self._notify({
+                        "action": "GAS_WARNING",
+                        "token_symbol": token_symbol,
+                        "details": str(buy.get("error")),
+                    })
                 return 0
 
+            # Realized truth from the chain
+            fill_price = float(buy.get("entry_price_usd") or 0.0)
+            tokens_held = float(buy.get("tokens_received") or 0.0)
+            tokens_held_raw = int(buy.get("tokens_received_raw") or 0)
+            usd_spent = float(buy.get("usd_spent") or position_size_usd)
+            tx_hash = buy.get("signature")
+            fees_sol = float(buy.get("fee_sol") or 0.0)
+
+            if fill_price <= 0 or tokens_held <= 0:
+                await self.db.credit_balance(
+                    position_size_usd, "OPEN_FAILED_REFUND", None,
+                    f"{token_symbol}: confirmed swap but unreadable fill",
+                )
+                logger.error("LIVE BUY for %s confirmed but fill unreadable — refunded", token_symbol)
+                return 0
+
+            # Reconcile the reservation against what was really spent.
+            drift = position_size_usd - usd_spent
+            if abs(drift) > 0.005:
+                await self.db.credit_balance(
+                    drift, "OPEN_FILL_ADJUST", None,
+                    f"{token_symbol}: reserved ${position_size_usd:.4f}, spent ${usd_spent:.4f}",
+                )
+
+            slip_pct = ((fill_price - entry_price) / entry_price * 100) if entry_price > 0 else 0.0
+            logger.info(
+                "LIVE FILL %s: quoted $%.10f -> realized $%.10f (%+.2f%% slippage) | "
+                "%.6f tokens for $%.4f",
+                token_symbol, entry_price, fill_price, slip_pct, tokens_held, usd_spent,
+            )
+        else:
+            # Paper mode only: model slippage so simulated results aren't optimistic.
+            # This is explicitly NOT applied to live trades any more.
+            slippage_pct = random.uniform(settings.PAPER_SLIPPAGE_MIN_PCT,
+                                          settings.PAPER_SLIPPAGE_MAX_PCT) / 100
+            fill_price = entry_price * (1 + slippage_pct)
+            tokens_held = position_size_usd / fill_price if fill_price > 0 else 0.0
+            usd_spent = position_size_usd
+            logger.info(
+                "PAPER OPEN %s: $%.10f (modelled slippage %.2f%%) size $%.2f",
+                token_symbol, fill_price, slippage_pct * 100, position_size_usd,
+            )
+
+        # SL / TP anchored to the price we actually got
+        adjusted_sl = fill_price * (1 - sl_distance_pct)
+        adjusted_tp = fill_price * (1 + tp_distance_pct)
+
         wallet_id = None
-        if is_live:
+        if live:
             try:
                 wallets = await self.db.get_managed_wallets()
                 matched = [w for w in wallets if w.get("address") == settings.SOLANA_WALLET_ADDRESS]
@@ -123,41 +234,55 @@ class PaperTrader:
             token_address=token_address,
             token_symbol=token_symbol,
             chain=chain,
-            entry_price=slipped_entry,
-            position_size_usd=position_size_usd,
+            entry_price=fill_price,
+            position_size_usd=usd_spent,
             stop_loss_price=adjusted_sl,
             take_profit_price=adjusted_tp,
-            is_live=is_live,
+            is_live=live,
             tx_hash=tx_hash,
             tokens_held=tokens_held,
-            wallet_id=wallet_id
+            wallet_id=wallet_id,
         )
 
-        # Initialize highest price tracking for trailing stop
-        self._highest_prices[trade_id] = slipped_entry
+        if not trade_id:
+            logger.error("CRITICAL: %s filled on chain but the DB row could not be created. "
+                         "Flagging for reconciliation.", token_symbol)
+            await self._notify({
+                "action": "LIVE_ERROR",
+                "token_symbol": token_symbol,
+                "details": "Bought on chain but failed to record the trade. Run /reconcile.",
+            })
+            return 0
 
-        # Deduct from portfolio
-        portfolio = await self.db.get_portfolio()
-        if portfolio:
-            new_balance = portfolio["current_balance"] - position_size_usd
-            await self.db.update_portfolio(
-                current_balance=new_balance,
-                total_trades=portfolio["total_trades"],
-                winning_trades=portfolio["winning_trades"],
-                total_pnl_usd=portfolio["total_pnl_usd"],
-                total_pnl_pct=portfolio["total_pnl_pct"]
-            )
+        await self.db.record_fill(
+            trade_id=trade_id, entry_price=fill_price, tokens_held=tokens_held,
+            tokens_held_raw=tokens_held_raw, usd_spent=usd_spent, tx_hash=tx_hash,
+            fees_sol=fees_sol,
+        )
+        if trader_handle:
+            try:
+                await self.db.set_trade_handle(trade_id, trader_handle, whale_entry_usd)
+            except Exception:
+                pass
 
+        # Price just moved because of our own fill — don't serve a stale cache to the
+        # SL checker 5 seconds from now.
+        self.market_data.invalidate(token_address)
         return trade_id
+
+    # ──────────────────────────────────────────────
+    #  Monitor / close
+    # ──────────────────────────────────────────────
 
     async def check_and_close_positions(self) -> list[dict]:
         """
-        Check all open positions against current prices.
-        Implements:
-        1. Stop Loss check
-        2. Take Profit check
-        3. Trailing Stop (move SL up as price rises)
-        4. Time-based expiry (close after POSITION_TIMEOUT_HOURS)
+        One monitoring pass over every open position.
+
+        Order of operations per position:
+          1. refresh price (fail safe if unreliable)
+          2. stop loss / trailing stop
+          3. TP1 -> TP2 -> TP3 ladder (may cascade within one pass on a gap up)
+          4. time-based expiry
         """
         open_trades = await self.db.get_open_trades()
         closed_positions = []
@@ -165,320 +290,647 @@ class PaperTrader:
 
         for trade in open_trades:
             try:
-                trade_id = trade["id"]
-
-                # Fetch current price
-                price_data = await self.market_data.get_token_price(
-                    trade["token_address"], trade["chain"]
-                )
-
-                if not price_data:
-                    logger.warning("No price for %s", trade["token_symbol"])
-                    continue
-
-                current_price = price_data["price_usd"]
-                entry_price = trade["entry_price"]
-                position_size = trade["position_size_usd"]
-
-                # Calculate current unrealized PnL
-                price_change_pct = ((current_price - entry_price) / entry_price) * 100
-
-                # ── Trailing Stop Logic ─────────────────
-                highest = self._highest_prices.get(trade_id, entry_price)
-
-                if current_price > highest:
-                    self._highest_prices[trade_id] = current_price
-                    highest = current_price
-
-                # Activate trailing stop when price is up by activation threshold
-                activation_pct = settings.TRAILING_STOP_ACTIVATION_PCT
-                trail_distance_pct = settings.TRAILING_STOP_DISTANCE_PCT
-
-                if highest > entry_price * (1 + activation_pct / 100):
-                    # Trail is active — move SL up
-                    trailing_sl = highest * (1 - trail_distance_pct / 100)
-
-                    # Only move SL up, never down
-                    if trailing_sl > trade["stop_loss_price"]:
-                        trade["stop_loss_price"] = trailing_sl
-                        logger.info(
-                            "TRAIL: %s SL moved up to $%.10f (highest: $%.10f, +%.1f%%)",
-                            trade["token_symbol"], trailing_sl, highest, 
-                            ((highest - entry_price) / entry_price) * 100
-                        )
-
-                # ── Check Stop Loss ─────────────────────
-                if current_price <= trade["stop_loss_price"]:
-                    pnl_pct = ((trade["stop_loss_price"] - entry_price) / entry_price) * 100
-                    pnl_usd = position_size * (pnl_pct / 100)
-
-                    close_status = "CLOSED_SL"
-                    # If SL was trailed above entry, it's actually a profitable trailing stop
-                    if trade["stop_loss_price"] > entry_price:
-                        close_status = "CLOSED_TRAIL"
-
-                    closed_info = await self._close_trade(
-                        trade, trade["stop_loss_price"], pnl_usd, pnl_pct, close_status
-                    )
-                    if closed_info:
-                        closed_positions.append(closed_info)
-                    continue
-
-                # ── 3-Tier Take-Profit (Scale-Out Architecture) ───────
-                current_stage = self._trade_tp_stages.get(trade_id, trade.get("is_scaled_out", 0) or 0)
-
-                # Tier 1: Sell 40% at +20% & Move Stop Loss to Breakeven ($0.00 Risk!)
-                if current_stage < 1 and price_change_pct >= settings.TIERED_TP1_PCT:
-                    partial_ratio = settings.TIERED_TP1_SELL_RATIO
-                    sell_size = position_size * partial_ratio
-                    partial_pnl_usd = sell_size * (price_change_pct / 100)
-                    new_size = position_size - sell_size
-                    new_sl = entry_price  # Move Stop Loss to Breakeven ($0 risk!)
-
-                    # If live trade, execute partial sell (40%) on Jupiter
-                    if trade.get("is_live") and self.solana_trader and settings.SOLANA_PRIVATE_KEY:
-                        try:
-                            sell_res = await self.solana_trader.sell_token_for_sol(
-                                private_key_b58=settings.SOLANA_PRIVATE_KEY,
-                                token_mint=trade["token_address"],
-                                sell_ratio=partial_ratio,
-                                slippage_bps=500
-                            )
-                            if not sell_res.get("success"):
-                                logger.error("Live TP1 sell failed on Jupiter: %s. Will retry next pulse.", sell_res.get("error"))
-                                continue
-                            logger.info("⚡ LIVE TP1 CONFIRMED on Solscan: %s", sell_res.get("solscan_url"))
-                        except Exception as e:
-                            logger.error("Live TP1 sell error: %s", e)
-                            continue
-
-                    await self.db.record_partial_scale_out(trade_id, partial_pnl_usd, new_size, new_sl, scale_stage=1)
-                    self._trade_tp_stages[trade_id] = 1
-                    trade["position_size_usd"] = new_size
-                    trade["stop_loss_price"] = new_sl
-                    trade["is_scaled_out"] = 1
-                    position_size = new_size
-                    current_stage = 1
-
-                    logger.info(
-                        "TIERED TP1 HIT: %s surged +%.1f%%! Sold 40%% for +$%.2f profit. Stop Loss moved to BREAKEVEN ($0 risk)!",
-                        trade["token_symbol"], price_change_pct, partial_pnl_usd
-                    )
-
-                    if self.on_event_callback:
-                        try:
-                            await self.on_event_callback({
-                                "action": "TRADE_SCALE_OUT_TP1",
-                                "trade_id": trade_id,
-                                "token_symbol": trade["token_symbol"],
-                                "pnl_pct": price_change_pct,
-                                "pnl_usd": partial_pnl_usd,
-                                "entry_price": entry_price,
-                                "current_price": current_price
-                            })
-                        except Exception as e:
-                            logger.error("Scale out TP1 callback error: %s", e)
-
-                # Tier 2: Sell 50% of remaining (30% of total) at +45% & Lock +15% Guaranteed Profit on Runner
-                if current_stage < 2 and price_change_pct >= settings.TIERED_TP2_PCT:
-                    partial_ratio = settings.TIERED_TP2_SELL_RATIO
-                    sell_size = position_size * partial_ratio
-                    partial_pnl_usd = sell_size * (price_change_pct / 100)
-                    new_size = position_size - sell_size
-                    new_sl = entry_price * 1.15  # Guaranteed +15% profit on the runner!
-
-                    # If live trade, execute partial sell on Jupiter
-                    if trade.get("is_live") and self.solana_trader and settings.SOLANA_PRIVATE_KEY:
-                        try:
-                            sell_res = await self.solana_trader.sell_token_for_sol(
-                                private_key_b58=settings.SOLANA_PRIVATE_KEY,
-                                token_mint=trade["token_address"],
-                                sell_ratio=partial_ratio,
-                                slippage_bps=500
-                            )
-                            if not sell_res.get("success"):
-                                logger.error("Live TP2 sell failed on Jupiter: %s. Will retry next pulse.", sell_res.get("error"))
-                                continue
-                            logger.info("⚡ LIVE TP2 CONFIRMED on Solscan: %s", sell_res.get("solscan_url"))
-                        except Exception as e:
-                            logger.error("Live TP2 sell error: %s", e)
-                            continue
-
-                    await self.db.record_partial_scale_out(trade_id, partial_pnl_usd, new_size, new_sl, scale_stage=2)
-                    self._trade_tp_stages[trade_id] = 2
-                    trade["position_size_usd"] = new_size
-                    trade["stop_loss_price"] = new_sl
-                    trade["is_scaled_out"] = 2
-                    position_size = new_size
-                    current_stage = 2
-
-                    logger.info(
-                        "TIERED TP2 HIT: %s surged +%.1f%%! Sold 30%% for +$%.2f profit. Stop Loss locked at +15%% GUARANTEED PROFIT!",
-                        trade["token_symbol"], price_change_pct, partial_pnl_usd
-                    )
-
-                    if self.on_event_callback:
-                        try:
-                            await self.on_event_callback({
-                                "action": "TRADE_SCALE_OUT_TP2",
-                                "trade_id": trade_id,
-                                "token_symbol": trade["token_symbol"],
-                                "pnl_pct": price_change_pct,
-                                "pnl_usd": partial_pnl_usd,
-                                "entry_price": entry_price,
-                                "current_price": current_price
-                            })
-                        except Exception as e:
-                            logger.error("Scale out TP2 callback error: %s", e)
-
-                # Tier 3: Moonbag Runner at +80%+ or Trailing Stop
-                tp3_target = entry_price * (1 + settings.TIERED_TP3_PCT / 100)
-                if current_price >= tp3_target:
-                    pnl_pct = ((current_price - entry_price) / entry_price) * 100
-                    pnl_usd = position_size * (pnl_pct / 100)
-
-                    closed_info = await self._close_trade(
-                        trade, current_price, pnl_usd, pnl_pct, "CLOSED_TP3"
-                    )
-                    if closed_info:
-                        closed_positions.append(closed_info)
-                    continue
-
-                # ── Time-based Expiry ───────────────────
-                opened_at_str = trade.get("opened_at")
-                if opened_at_str:
-                    try:
-                        if isinstance(opened_at_str, str):
-                            try:
-                                opened_at = datetime.fromisoformat(opened_at_str.replace('Z', '+00:00'))
-                            except ValueError:
-                                opened_at = datetime.strptime(opened_at_str, "%Y-%m-%d %H:%M:%S")
-                                opened_at = opened_at.replace(tzinfo=timezone.utc)
-                        else:
-                            opened_at = opened_at_str
-
-                        if opened_at.tzinfo is None:
-                            opened_at = opened_at.replace(tzinfo=timezone.utc)
-
-                        timeout = timedelta(hours=settings.POSITION_TIMEOUT_HOURS)
-                        if now - opened_at >= timeout:
-                            # Close at current market price
-                            pnl_pct = price_change_pct
-                            pnl_usd = position_size * (pnl_pct / 100)
-
-                            closed_info = await self._close_trade(
-                                trade, current_price, pnl_usd, pnl_pct, "CLOSED_TIMEOUT"
-                            )
-                            if closed_info:
-                                closed_positions.append(closed_info)
-                            logger.info(
-                                "TIMEOUT: %s closed after %.0fh | PnL: $%.2f (%.1f%%)",
-                                trade["token_symbol"], settings.POSITION_TIMEOUT_HOURS,
-                                pnl_usd, pnl_pct
-                            )
-                            continue
-                    except Exception as e:
-                        logger.warning("Error parsing opened_at for trade %d: %s", trade_id, e)
-
+                closed = await self._check_one(trade, now)
+                if closed:
+                    closed_positions.append(closed)
             except Exception as e:
                 logger.error("Error checking position %s: %s",
-                             trade.get("token_symbol", "?"), e)
+                             trade.get("token_symbol", "?"), e, exc_info=True)
                 continue
 
         return closed_positions
 
-    async def _close_trade(self, trade: dict, exit_price: float, pnl_usd: float,
-                            pnl_pct: float, status: str) -> dict:
-        """Close a trade and update portfolio."""
+    async def _check_one(self, trade: dict, now: datetime) -> dict | None:
         trade_id = trade["id"]
+        symbol = trade.get("token_symbol") or "?"
 
-        # If live trade, execute full sell on Jupiter DEX
-        exit_tx = None
-        if trade.get("is_live") and self.solana_trader and settings.SOLANA_PRIVATE_KEY:
-            try:
-                sell_res = await self.solana_trader.sell_token_for_sol(
-                    private_key_b58=settings.SOLANA_PRIVATE_KEY,
-                    token_mint=trade["token_address"],
-                    sell_ratio=1.0,
-                    slippage_bps=500
-                )
-                if sell_res.get("success"):
-                    exit_tx = sell_res.get("signature")
-                    logger.info("⚡ LIVE FULL EXIT CONFIRMED on Solscan: %s", sell_res.get("solscan_url"))
-                else:
-                    err_msg = sell_res.get("error", "Unknown error")
-                    if "Zero token balance" in err_msg:
-                        logger.info("Live sell: token already zero in wallet for %s. Closing record.", trade["token_symbol"])
-                        status = "CLOSED_MANUAL"
-                    else:
-                        logger.error("Live exit swap failed on Jupiter for %s: %s. Retrying next pulse.", trade["token_symbol"], err_msg)
-                        return None
-            except Exception as e:
-                logger.error("Live exit sell error: %s", e)
+        if trade.get("needs_reconcile"):
+            return None   # the reconciler owns this row until it is resolved
+
+        entry_price = float(trade.get("entry_price") or 0.0)
+        if entry_price <= 0:
+            logger.error("Trade #%d (%s) has a non-positive entry price — flagging for reconcile",
+                         trade_id, symbol)
+            await self.db.mark_needs_reconcile(trade_id, True, "invalid entry price")
+            return None
+
+        price_data = await self.market_data.get_token_price(trade["token_address"], trade["chain"])
+        if not price_data or price_data.get("price_usd", 0) <= 0:
+            # Fail SAFE: we cannot act without a price, but we must not act on a guess.
+            # The timeout exit below is the backstop for a permanently unpriceable token.
+            logger.warning("No price for %s (trade #%d) — risk management paused this pass",
+                           symbol, trade_id)
+            return await self._maybe_timeout(trade, now, None)
+
+        current_price = float(price_data["price_usd"])
+        confidence = price_data.get("confidence", "medium")
+
+        # Never trigger an exit on a price our two sources disagree about — that is
+        # precisely how the old decimals bug dumped healthy positions instantly.
+        if confidence == "low":
+            logger.warning(
+                "Price for %s is low-confidence (sources %.1f%% apart) — not acting this pass",
+                symbol, price_data.get("source_spread_pct", 0) or 0,
+            )
+            return None
+
+        position_size = float(trade.get("position_size_usd") or 0.0)
+        tokens_raw = int(trade.get("tokens_held_raw") or 0)
+        stage = int(trade.get("is_scaled_out") or 0)
+        price_change_pct = (current_price - entry_price) / entry_price * 100
+
+        # ── Trailing ratchet (persisted) ────────────────────────
+        highest = max(float(trade.get("highest_price") or 0.0), entry_price)
+        if current_price > highest:
+            highest = current_price
+            await self.db.update_highest_price(trade_id, current_price)
+
+        stop_loss = float(trade.get("stop_loss_price") or 0.0)
+
+        # The trail only engages AFTER TP1 has banked. Previously it activated at +10%
+        # while TP1 sat at +20%, so it always pre-empted the ladder and no trade in the
+        # entire history ever scaled out.
+        if stage >= 1:
+            trail_distance = (settings.TRAIL_DISTANCE_AFTER_TP2_PCT if stage >= 2
+                              else settings.TRAIL_DISTANCE_AFTER_TP1_PCT)
+            activation = entry_price * (1 + settings.TRAIL_ACTIVATION_AFTER_TP1_PCT / 100)
+            if highest >= activation:
+                trailing_sl = highest * (1 - trail_distance / 100)
+                if trailing_sl > stop_loss:
+                    await self.db.update_stop_loss(trade_id, trailing_sl, highest)
+                    stop_loss = trailing_sl
+                    logger.info(
+                        "TRAIL %s: SL -> $%.10f (high $%.10f, +%.1f%% from entry)",
+                        symbol, trailing_sl, highest, (highest - entry_price) / entry_price * 100,
+                    )
+
+        # ── Stop loss / trailing stop ───────────────────────────
+        if stop_loss > 0 and current_price <= stop_loss:
+            status = "CLOSED_TRAIL" if stop_loss > entry_price else "CLOSED_SL"
+            return await self._exit_position(trade, current_price, status,
+                                             reason=f"price {current_price:.10f} <= SL {stop_loss:.10f}")
+
+        # ── Tiered take-profit ladder ───────────────────────────
+        # A tiny epsilon so a price sitting exactly on the target triggers. Without it
+        # float error makes (1.20-1.00)/1.00*100 evaluate to 19.999999999999996 and the
+        # tier silently waits for the next tick.
+        EPS = 1e-9
+
+        tp1_hit = stage < 1 and price_change_pct >= settings.TIERED_TP1_PCT - EPS
+        if tp1_hit:
+            # max() so a tier can only ever RAISE the stop. If the trailing stop has
+            # already ratcheted above this tier's level, overwriting it would hand back
+            # profit that was already locked in.
+            ok = await self._scale_out(trade, current_price, stage_target=1,
+                                        sell_fraction=settings.TIERED_TP1_SELL_RATIO,
+                                        new_sl=max(entry_price, stop_loss))
+            if not ok:
                 return None
+            trade = await self._refresh(trade_id) or trade
+            stage = int(trade.get("is_scaled_out") or 0)
+            position_size = float(trade.get("position_size_usd") or 0.0)
+            stop_loss = float(trade.get("stop_loss_price") or 0.0)
 
-        await self.db.close_paper_trade(trade_id, exit_price, pnl_usd, pnl_pct, status, exit_tx_hash=exit_tx)
+        tp2_hit = stage < 2 and price_change_pct >= settings.TIERED_TP2_PCT - EPS
+        if tp2_hit:
+            tp2_lock = entry_price * (1 + settings.TP2_LOCK_PROFIT_PCT / 100)
+            ok = await self._scale_out(trade, current_price, stage_target=2,
+                                        sell_fraction=settings.TIERED_TP2_SELL_RATIO,
+                                        new_sl=max(tp2_lock, stop_loss))
+            if not ok:
+                return None
+            trade = await self._refresh(trade_id) or trade
+            stage = int(trade.get("is_scaled_out") or 0)
+            position_size = float(trade.get("position_size_usd") or 0.0)
+            stop_loss = float(trade.get("stop_loss_price") or 0.0)
 
-        # Clean up trailing stop tracking
-        self._highest_prices.pop(trade_id, None)
+        if price_change_pct >= settings.TIERED_TP3_PCT - EPS:
+            return await self._exit_position(trade, current_price, "CLOSED_TP3",
+                                             reason=f"TP3 target +{settings.TIERED_TP3_PCT}% reached")
 
-        # Update portfolio: return position + PnL to balance
-        portfolio = await self.db.get_portfolio()
-        if portfolio:
-            position_size = trade["position_size_usd"]
-            new_balance = portfolio["current_balance"] + position_size + pnl_usd
+        return await self._maybe_timeout(trade, now, current_price)
 
-            # Recalculate stats from all closed trades
-            all_trades = await self.db.get_all_trades(limit=1000)
-            closed_trades = [t for t in all_trades if t["status"] != "OPEN"]
-            total_closed = len(closed_trades)
-            winning_closed = sum(1 for t in closed_trades if t["pnl_usd"] > 0)
-            total_pnl = sum(t["pnl_usd"] for t in closed_trades)
-            initial = portfolio["initial_balance"]
-            total_pnl_pct = (total_pnl / initial * 100) if initial > 0 else 0
+    async def _refresh(self, trade_id: int) -> dict | None:
+        for t in await self.db.get_open_trades():
+            if t["id"] == trade_id:
+                return t
+        return None
 
-            await self.db.update_portfolio(
-                current_balance=new_balance,
-                total_trades=total_closed,
-                winning_trades=winning_closed,
-                total_pnl_usd=total_pnl,
-                total_pnl_pct=total_pnl_pct
+    async def _maybe_timeout(self, trade: dict, now: datetime, current_price: float | None) -> dict | None:
+        opened_at = self._parse_ts(trade.get("opened_at"))
+        if not opened_at:
+            return None
+        if now - opened_at < timedelta(hours=settings.POSITION_TIMEOUT_HOURS):
+            return None
+        if current_price is None:
+            # Unpriceable AND expired: liquidate at whatever the market gives us.
+            logger.warning("Trade #%d (%s) expired and unpriceable — liquidating at market",
+                           trade["id"], trade.get("token_symbol"))
+            return await self._exit_position(trade, 0.0, "CLOSED_TIMEOUT",
+                                             reason="expired, no price available")
+        return await self._exit_position(trade, current_price, "CLOSED_TIMEOUT",
+                                         reason=f"held > {settings.POSITION_TIMEOUT_HOURS}h")
+
+    # ──────────────────────────────────────────────
+    #  Scale-out
+    # ──────────────────────────────────────────────
+
+    async def _scale_out(self, trade: dict, current_price: float, stage_target: int,
+                          sell_fraction: float, new_sl: float) -> bool:
+        """
+        Bank part of a winner. Returns True if the tier was booked.
+
+        Live sells use an EXACT base-unit amount derived from the position's recorded
+        holdings, never a ratio applied to the live wallet balance — that ratio-on-stale-
+        balance bug is what made TP2 sell 50% of the original position one second after
+        TP1 and then stranded the remainder behind a failed final exit.
+        """
+        trade_id = trade["id"]
+        symbol = trade.get("token_symbol") or "?"
+        position_size = float(trade.get("position_size_usd") or 0.0)
+        tokens_raw = int(trade.get("tokens_held_raw") or 0)
+        entry_price = float(trade.get("entry_price") or 0.0)
+        price_change_pct = (current_price - entry_price) / entry_price * 100 if entry_price else 0.0
+
+        sell_raw = int(tokens_raw * sell_fraction) if tokens_raw else 0
+        usd_received = None
+        exit_tx = None
+        fees_sol = 0.0
+
+        if trade.get("is_live") and self._live_enabled(trade.get("chain", "")):
+            if sell_raw <= 0:
+                logger.error("TP%d on %s: no recorded token amount to sell — flagging reconcile",
+                             stage_target, symbol)
+                await self.db.mark_needs_reconcile(trade_id, True, "missing tokens_held_raw")
+                return False
+
+            sell = await self.solana_trader.sell_token(
+                private_key_b58=settings.SOLANA_PRIVATE_KEY,
+                token_mint=trade["token_address"],
+                sell_raw_amount=sell_raw,
+                slippage_bps=settings.EXIT_SLIPPAGE_BPS,
+            )
+            if not sell.get("success"):
+                attempts = await self.db.record_exit_failure(
+                    trade_id, f"TP{stage_target}: {sell.get('error')}"
+                )
+                logger.error("LIVE TP%d sell failed for %s (attempt %d): %s",
+                             stage_target, symbol, attempts, sell.get("error"))
+                await self._escalate_exit_failure(trade, attempts, sell.get("error"))
+                return False
+
+            await self.db.reset_exit_failures(trade_id)
+            usd_received = float(sell.get("usd_received") or 0.0)
+            exit_tx = sell.get("signature")
+            fees_sol = float(sell.get("fee_sol") or 0.0)
+            sold_raw = int(sell.get("tokens_sold_raw") or sell_raw)
+            remaining_raw = max(0, tokens_raw - sold_raw)
+            # Profit measured against the cost basis of the slice we just sold.
+            cost_basis = position_size * (sold_raw / tokens_raw) if tokens_raw else 0.0
+            partial_pnl = usd_received - cost_basis
+            new_size = max(0.0, position_size - cost_basis)
+            logger.info("LIVE TP%d %s: sold %d units for $%.4f (cost $%.4f, profit $%+.4f)",
+                        stage_target, symbol, sold_raw, usd_received, cost_basis, partial_pnl)
+        else:
+            remaining_raw = max(0, tokens_raw - sell_raw) if tokens_raw else 0
+            cost_basis = position_size * sell_fraction
+            partial_pnl = cost_basis * (price_change_pct / 100)
+            new_size = position_size - cost_basis
+
+        booked = await self.db.record_partial_scale_out(
+            trade_id=trade_id,
+            partial_pnl_usd=partial_pnl,
+            new_size_usd=new_size,
+            new_sl=new_sl,
+            scale_stage=stage_target,
+            usd_received=usd_received,
+            tokens_remaining_raw=remaining_raw,
+            fees_sol=fees_sol,
+            exit_tx=exit_tx,
+        )
+        if not booked:
+            return False
+
+        pct_of_total = sell_fraction * 100
+        logger.info(
+            "TIERED TP%d HIT: %s at %+.1f%% | banked $%+.4f on %.0f%% of the position | SL -> $%.10f",
+            stage_target, symbol, price_change_pct, partial_pnl, pct_of_total, new_sl,
+        )
+        await self._notify({
+            "action": f"TRADE_SCALE_OUT_TP{stage_target}",
+            "trade_id": trade_id,
+            "token_symbol": symbol,
+            "pnl_pct": price_change_pct,
+            "pnl_usd": partial_pnl,
+            "entry_price": entry_price,
+            "current_price": current_price,
+            "new_stop_loss": new_sl,
+            "is_live": bool(trade.get("is_live")),
+            "tx_hash": exit_tx,
+        })
+        return True
+
+    # ──────────────────────────────────────────────
+    #  Exit
+    # ──────────────────────────────────────────────
+
+    async def _exit_position(self, trade: dict, exit_price: float, status: str,
+                              reason: str = "") -> dict | None:
+        """
+        Fully close a position. For live trades the sell must CONFIRM before the row is
+        settled, and PnL is derived from the USDC actually received.
+        """
+        trade_id = trade["id"]
+        symbol = trade.get("token_symbol") or "?"
+        entry_price = float(trade.get("entry_price") or 0.0)
+        position_size = float(trade.get("position_size_usd") or 0.0)
+        tokens_raw = int(trade.get("tokens_held_raw") or 0)
+
+        usd_received = None
+        exit_tx = None
+        fees_sol = 0.0
+
+        if trade.get("is_live") and self._live_enabled(trade.get("chain", "")):
+            sell = await self.solana_trader.sell_token(
+                private_key_b58=settings.SOLANA_PRIVATE_KEY,
+                token_mint=trade["token_address"],
+                sell_raw_amount=tokens_raw if tokens_raw > 0 else None,
+                sell_ratio=1.0,
+                slippage_bps=settings.EXIT_SLIPPAGE_BPS,
             )
 
-        result_tag = "WIN" if pnl_usd >= 0 else "LOSS"
-        pnl_sign = "+" if pnl_usd >= 0 else ""
+            if not sell.get("success"):
+                if sell.get("zero_balance"):
+                    # Tokens are genuinely gone (sold manually, or the buy never landed).
+                    # Settle honestly at zero proceeds rather than booking a modelled PnL.
+                    logger.warning(
+                        "Exit %s: wallet holds none of this token. Settling as externally closed "
+                        "with $0 proceeds — reconciliation will correct the book if needed.", symbol,
+                    )
+                    status = "CLOSED_EXTERNAL"
+                    usd_received = 0.0
+                else:
+                    attempts = await self.db.record_exit_failure(trade_id, str(sell.get("error")))
+                    logger.error("LIVE EXIT failed for %s (attempt %d): %s",
+                                 symbol, attempts, sell.get("error"))
+                    await self._escalate_exit_failure(trade, attempts, sell.get("error"))
+                    return None
+            else:
+                await self.db.reset_exit_failures(trade_id)
+                usd_received = float(sell.get("usd_received") or 0.0)
+                exit_tx = sell.get("signature")
+                fees_sol = float(sell.get("fee_sol") or 0.0)
+                if sell.get("exit_price_usd"):
+                    exit_price = float(sell["exit_price_usd"])
+
+        if usd_received is not None:
+            pnl_usd = usd_received - position_size
+            pnl_pct = (pnl_usd / position_size * 100) if position_size > 0 else 0.0
+        else:
+            pnl_pct = ((exit_price - entry_price) / entry_price * 100) if entry_price > 0 else 0.0
+            pnl_usd = position_size * (pnl_pct / 100)
+
+        settled = await self.db.close_paper_trade(
+            trade_id=trade_id, exit_price=exit_price, pnl_usd=pnl_usd, pnl_pct=pnl_pct,
+            status=status, exit_tx_hash=exit_tx, usd_received=usd_received, fees_sol=fees_sol,
+        )
+        if not settled:
+            return None    # already settled by another path — do not double count
+
+        self._alerted_exits.discard(trade_id)
+        self.market_data.invalidate(trade["token_address"])
+
+        total_pnl = pnl_usd + float(trade.get("partial_pnl_usd") or 0.0)
+        tag = "WIN" if total_pnl >= 0 else "LOSS"
         logger.info(
-            "%s: %s | Exit: $%.10f | PnL: %s$%.2f (%s%.1f%%) | %s",
-            result_tag, trade["token_symbol"], exit_price,
-            pnl_sign, pnl_usd, pnl_sign, pnl_pct, status
+            "%s: %s | exit $%.10f | trade PnL $%+.4f (%.2f%%) | incl. scale-outs $%+.4f | %s | %s",
+            tag, symbol, exit_price, pnl_usd, pnl_pct, total_pnl, status, reason,
         )
 
-        # Update trader reputation and consecutive losses tracker
         try:
             await self.db.record_trader_trade_result(
-                trade["trader_id"],
-                pnl_usd > 0,
+                trade["trader_id"], total_pnl > 0,
                 cooldown_losses=settings.TRADER_COOLDOWN_LOSSES,
-                cooldown_hours=settings.TRADER_COOLDOWN_HOURS
+                cooldown_hours=settings.TRADER_COOLDOWN_HOURS,
             )
         except Exception as e:
-            logger.error("Error recording trader result in DB: %s", e)
+            logger.error("Error recording trader result: %s", e)
 
         return {
             "trade_id": trade_id,
-            "token_symbol": trade["token_symbol"],
+            "token_symbol": symbol,
             "token_address": trade["token_address"],
-            "entry_price": trade["entry_price"],
+            "entry_price": entry_price,
             "exit_price": exit_price,
             "pnl_usd": pnl_usd,
             "pnl_pct": pnl_pct,
+            "total_pnl_usd": total_pnl,
+            "partial_pnl_usd": float(trade.get("partial_pnl_usd") or 0.0),
             "status": status,
-            "position_size": trade["position_size_usd"],
+            "position_size": position_size,
+            "usd_received": usd_received,
+            "is_live": bool(trade.get("is_live")),
+            "exit_tx_hash": exit_tx,
             "trader_name": trade.get("display_name", "Unknown"),
         }
 
+    async def _escalate_exit_failure(self, trade: dict, attempts: int, error: str):
+        """Make a stuck exit loud instead of letting it retry silently forever."""
+        trade_id = trade["id"]
+        symbol = trade.get("token_symbol") or "?"
+
+        if attempts >= MAX_EXIT_ATTEMPTS_BEFORE_GIVEUP:
+            await self.db.mark_needs_reconcile(
+                trade_id, True, f"exit failed {attempts}x: {str(error)[:200]}"
+            )
+            await self._notify({
+                "action": "EXIT_STUCK",
+                "trade_id": trade_id,
+                "token_symbol": symbol,
+                "details": (
+                    f"Could not exit {symbol} after {attempts} attempts. The position has been "
+                    f"parked (it no longer blocks new trades) and needs manual attention.\n\n"
+                    f"Last error: {error}"
+                ),
+            })
+            logger.error("Trade #%d (%s) parked after %d failed exits", trade_id, symbol, attempts)
+            return
+
+        if attempts == MAX_EXIT_ATTEMPTS_BEFORE_ALERT and trade_id not in self._alerted_exits:
+            self._alerted_exits.add(trade_id)
+            await self._notify({
+                "action": "EXIT_RETRY",
+                "trade_id": trade_id,
+                "token_symbol": symbol,
+                "details": (
+                    f"{symbol} has failed to exit {attempts} times and is still being retried.\n\n"
+                    f"Last error: {error}"
+                ),
+            })
+
+    # ──────────────────────────────────────────────
+    #  Manual close
+    # ──────────────────────────────────────────────
+
+    async def manual_close(self, trade_id: int) -> dict | None:
+        trade = next((t for t in await self.db.get_open_trades() if t["id"] == trade_id), None)
+        if not trade:
+            return None
+
+        price = float(trade.get("entry_price") or 0.0)
+        pinfo = await self.market_data.get_token_price(trade["token_address"], trade["chain"])
+        if pinfo and pinfo.get("price_usd", 0) > 0:
+            price = float(pinfo["price_usd"])
+
+        return await self._exit_position(trade, price, "CLOSED_MANUAL", reason="manual /close")
+
+    async def exit_position_now(self, trade_id: int, status: str = "CLOSED_MANUAL",
+                                reason: str = "") -> dict | None:
+        """
+        Close a specific position at market immediately.
+
+        Used by whale-sell mirroring: when the trader we copied exits, we exit too. That
+        is what actually makes this a copy-trading bot — the previous version copied only
+        entries and then applied its own invented exit ladder, which is a different
+        strategy with different expectancy.
+        """
+        trade = next((t for t in await self.db.get_open_trades() if t["id"] == trade_id), None)
+        if not trade:
+            return None
+
+        price = float(trade.get("entry_price") or 0.0)
+        pinfo = await self.market_data.get_token_price(trade["token_address"], trade["chain"])
+        if pinfo and pinfo.get("price_usd", 0) > 0:
+            price = float(pinfo["price_usd"])
+
+        return await self._exit_position(trade, price, status, reason=reason)
+
+    # ──────────────────────────────────────────────
+    #  Reconciliation — make the book match the chain
+    # ──────────────────────────────────────────────
+
+    async def reconcile(self, fix_balance: bool = True) -> dict:
+        """
+        Compare every open LIVE position against actual wallet holdings, and the book
+        balance against actual USDC.
+
+        This is what the bot never had. Without it, a swap that failed on chain left a
+        phantom position whose fabricated PnL was credited to the real book — the
+        mechanism that inflated the balance ~26x and produced a 100%-of-capital trade.
+        """
+        report = {"checked": 0, "phantom_closed": 0, "orphans": 0, "balance_adjusted": None,
+                  "notes": [], "errors": []}
+
+        if not (settings.TRADING_MODE == "LIVE" and self.solana_trader
+                and settings.SOLANA_WALLET_ADDRESS):
+            report["notes"].append("Not in LIVE mode — nothing on chain to reconcile.")
+            return report
+
+        wallet = settings.SOLANA_WALLET_ADDRESS
+        open_trades = await self.db.get_open_trades()
+
+        for trade in open_trades:
+            if not trade.get("is_live") or (trade.get("chain") or "").lower() != "solana":
+                continue
+            report["checked"] += 1
+            trade_id = trade["id"]
+            symbol = trade.get("token_symbol") or "?"
+
+            try:
+                bal = await self.solana_trader.get_token_balance(wallet, trade["token_address"])
+            except Exception as e:
+                report["errors"].append(f"{symbol}: balance read failed ({e})")
+                continue
+
+            raw = int(bal.get("raw_amount") or 0)
+            opened_at = self._parse_ts(trade.get("opened_at"))
+            age = (datetime.now(timezone.utc) - opened_at).total_seconds() if opened_at else 1e9
+
+            # Give the RPC indexer time to see a brand-new buy before judging it phantom.
+            if raw <= 0 and age >= settings.RECONCILE_MIN_TRADE_AGE_SEC:
+                settled = await self.db.close_paper_trade(
+                    trade_id=trade_id, exit_price=0.0,
+                    pnl_usd=-float(trade.get("position_size_usd") or 0.0), pnl_pct=-100.0,
+                    status="CLOSED_PHANTOM", usd_received=0.0,
+                )
+                if settled:
+                    report["phantom_closed"] += 1
+                    msg = (f"{symbol}: DB said open but wallet holds none — the buy never landed. "
+                           f"Row closed with $0 proceeds.")
+                    report["notes"].append(msg)
+                    logger.warning("RECONCILE: %s", msg)
+                continue
+
+            if raw > 0:
+                recorded = int(trade.get("tokens_held_raw") or 0)
+                if recorded <= 0:
+                    await self.db.record_fill(
+                        trade_id=trade_id,
+                        entry_price=float(trade.get("entry_price") or 0.0),
+                        tokens_held=float(bal.get("ui_amount") or 0.0),
+                        tokens_held_raw=raw,
+                        usd_spent=float(trade.get("usd_spent") or trade.get("position_size_usd") or 0.0),
+                    )
+                    report["notes"].append(f"{symbol}: back-filled on-chain holdings ({raw} units)")
+                elif abs(raw - recorded) > max(1, recorded * 0.02):
+                    await self.db.record_fill(
+                        trade_id=trade_id,
+                        entry_price=float(trade.get("entry_price") or 0.0),
+                        tokens_held=float(bal.get("ui_amount") or 0.0),
+                        tokens_held_raw=raw,
+                        usd_spent=float(trade.get("usd_spent") or trade.get("position_size_usd") or 0.0),
+                    )
+                    report["notes"].append(
+                        f"{symbol}: holdings drifted (DB {recorded} -> chain {raw}); corrected"
+                    )
+                if trade.get("needs_reconcile"):
+                    await self.db.mark_needs_reconcile(trade_id, False)
+
+        # Orphans: tokens in the wallet with no open position tracking them.
+        try:
+            tracked = {
+                t["token_address"] for t in await self.db.get_open_trades()
+                if t.get("is_live")
+            }
+            held = await self.solana_trader.list_nonempty_token_accounts(wallet)
+            for h in held:
+                mint = h.get("mint")
+                if mint in (None, "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+                            "So11111111111111111111111111111111111111112"):
+                    continue
+                if mint not in tracked:
+                    report["orphans"] += 1
+                    adopted = await self._adopt_orphan(h)
+                    if adopted:
+                        report["adopted"] = report.get("adopted", 0) + 1
+                        report["notes"].append(
+                            f"ADOPTED orphan {adopted['symbol']} ({h.get('ui_amount')} tokens, "
+                            f"~${adopted['value_usd']:.2f}) as trade #{adopted['trade_id']} — "
+                            f"it now has a stop loss again"
+                        )
+                    else:
+                        report["notes"].append(
+                            f"orphan holding: {h.get('ui_amount')} of {mint[:12]} is in the wallet "
+                            f"with no open position tracking it (could not adopt — "
+                            f"unpriceable or below the minimum size)"
+                        )
+        except Exception as e:
+            report["errors"].append(f"orphan scan failed: {e}")
+
+        # Book balance vs real USDC. The wallet is the authority.
+        if fix_balance:
+            try:
+                usdc = await self.solana_trader.get_usdc_balance(wallet)
+                portfolio = await self.db.get_portfolio()
+                book = float(portfolio["current_balance"]) if portfolio else 0.0
+                if abs(usdc - book) > max(0.50, book * 0.02):
+                    await self.db.set_portfolio_balance(
+                        usdc,
+                        f"on-chain USDC ${usdc:.4f} vs book ${book:.4f} "
+                        f"(drift ${usdc - book:+.4f})",
+                    )
+                    report["balance_adjusted"] = {"from": book, "to": usdc}
+                    report["notes"].append(
+                        f"book balance corrected from ${book:.2f} to on-chain ${usdc:.2f}"
+                    )
+            except Exception as e:
+                report["errors"].append(f"balance reconcile failed: {e}")
+
+        return report
+
+    async def _adopt_orphan(self, holding: dict) -> dict | None:
+        """
+        Take an untracked wallet holding back under management.
+
+        This is what makes a wiped database survivable. On a host without a persistent
+        disk (a Render free Web Service, for example) every deploy, restart and sleep/wake
+        destroys the DB: the open-position rows vanish while the tokens stay in the wallet.
+        Previously those tokens became permanently unmanaged — no stop loss, no take
+        profit, nothing watching them.
+
+        We cannot recover the original entry price, so the position is adopted at the
+        CURRENT price. PnL is therefore measured from adoption, not from the original buy,
+        and the row is marked so that is never mistaken for real performance. The point is
+        not accounting — it is getting a stop loss back onto live money.
+        """
+        mint = holding.get("mint")
+        raw = int(holding.get("raw_amount") or 0)
+        ui = float(holding.get("ui_amount") or 0.0)
+        if not mint or raw <= 0 or ui <= 0:
+            return None
+
+        price_data = await self.market_data.get_token_price(mint, "solana")
+        if not price_data or price_data.get("price_usd", 0) <= 0:
+            return None
+
+        price = float(price_data["price_usd"])
+        value = ui * price
+        # Dust is not worth a position slot; it will be swept by the rent reclaim instead.
+        if value < settings.MIN_POSITION_SIZE_USD:
+            return None
+
+        symbol = price_data.get("symbol") or mint[:8]
+
+        try:
+            trader = await self.db.get_or_create_trader(
+                telegram_user_id="__recovered__", username="__recovered__",
+                display_name="Recovered position", channel_id="reconcile",
+            )
+            signal_id = await self.db.add_signal(
+                trader_id=trader["id"], message_id=0, channel_id="reconcile",
+                token_address=mint, token_symbol=symbol, chain="solana", action="BUY",
+                entry_price=price, is_honeypot=False,
+                liquidity_usd=price_data.get("liquidity_usd") or 0,
+                raw_message=(
+                    "Adopted by reconciliation: this token was in the wallet with no open "
+                    "position tracking it (most likely a database reset). Entry price is the "
+                    "price at adoption, NOT the original purchase price."
+                ),
+            )
+            # Protect it with the widest stop tier — we have no idea where it really
+            # entered, so we give it maximum room rather than stopping it out instantly.
+            sl = price * (1 - settings.STOP_LOSS_DECENT_PCT / 100)
+            tp = price * (1 + settings.TIERED_TP3_PCT / 100)
+
+            trade_id = await self.db.add_paper_trade(
+                signal_id=signal_id, trader_id=trader["id"], token_address=mint,
+                token_symbol=symbol, chain="solana", entry_price=price,
+                position_size_usd=value, stop_loss_price=sl, take_profit_price=tp,
+                is_live=True, tx_hash=None, tokens_held=ui, wallet_id=None,
+            )
+            if not trade_id:
+                return None
+
+            await self.db.record_fill(
+                trade_id=trade_id, entry_price=price, tokens_held=ui,
+                tokens_held_raw=raw, usd_spent=value, tx_hash=None,
+            )
+            logger.warning(
+                "RECONCILE ADOPTED %s: %.6f tokens worth $%.2f at $%.10f — stop set at "
+                "$%.10f. PnL on this row is measured from adoption, not the original entry.",
+                symbol, ui, value, price, sl,
+            )
+            await self._notify({
+                "action": "POSITION_ADOPTED",
+                "trade_id": trade_id,
+                "token_symbol": symbol,
+                "details": (
+                    f"Found {ui:,.4f} {symbol} (~${value:.2f}) in the wallet with nothing "
+                    f"tracking it — almost certainly a database reset.\n\n"
+                    f"It is now managed again with a stop at -{settings.STOP_LOSS_DECENT_PCT:.0f}%. "
+                    f"PnL for this position is counted from now, not from the original buy."
+                ),
+            })
+            return {"trade_id": trade_id, "symbol": symbol, "value_usd": value}
+        except Exception as e:
+            logger.error("Could not adopt orphan %s: %s", mint[:12], e)
+            return None
+
+    # ──────────────────────────────────────────────
+    #  Summaries
+    # ──────────────────────────────────────────────
+
     async def get_portfolio_summary_async(self) -> dict:
-        """Get comprehensive portfolio summary."""
         portfolio = await self.db.get_portfolio()
         open_trades = await self.db.get_open_trades()
 
@@ -492,10 +944,10 @@ class PaperTrader:
                 "open_positions_value": 0, "allocated_capital": 0,
             }
 
-        allocated = sum(t["position_size_usd"] for t in open_trades)
-        win_rate = 0
-        if portfolio["total_trades"] > 0:
-            win_rate = (portfolio["winning_trades"] / portfolio["total_trades"]) * 100
+        allocated = sum(float(t["position_size_usd"] or 0) for t in open_trades)
+        win_rate = 0.0
+        if portfolio["total_trades"]:
+            win_rate = portfolio["winning_trades"] / portfolio["total_trades"] * 100
 
         return {
             "initial_balance": portfolio["initial_balance"],
@@ -511,50 +963,9 @@ class PaperTrader:
         }
 
     async def get_open_positions_async(self) -> list[dict]:
-        """Get all open positions."""
         return await self.db.get_open_trades()
 
-    async def manual_close(self, trade_id: int) -> dict | None:
-        """Manually close an open position immediately at market price."""
-        open_trades = await self.db.get_open_trades()
-        trade = next((t for t in open_trades if t["id"] == trade_id), None)
-        if not trade:
-            return None
 
-        # Fetch current price
-        cur_price = trade["entry_price"]
-        try:
-            pinfo = await self.market_data.get_token_price(trade["token_address"], trade["chain"])
-            if pinfo and pinfo.get("price_usd", 0) > 0:
-                cur_price = pinfo["price_usd"]
-        except Exception:
-            pass
-
-        entry = trade["entry_price"]
-        pnl_pct = ((cur_price - entry) / entry * 100) if entry > 0 else 0.0
-        pnl_usd = trade["position_size_usd"] * (pnl_pct / 100)
-
-        closed = await self._close_trade(trade, cur_price, pnl_usd, pnl_pct, "CLOSED_MANUAL")
-        if not closed and trade.get("is_live") and self.solana_trader and settings.SOLANA_WALLET_ADDRESS:
-            # Check if tokens are already 0 in wallet (i.e. user already sold externally in Phantom)
-            try:
-                tok_bal = await self.solana_trader.get_token_balance(settings.SOLANA_WALLET_ADDRESS, trade["token_address"])
-                if tok_bal.get("raw_amount", 0) <= 0:
-                    logger.info("Manual close: tokens already 0 in wallet. Clearing DB record for trade #%d.", trade_id)
-                    await self.db.close_paper_trade(trade_id, cur_price, pnl_usd, pnl_pct, "CLOSED_MANUAL")
-                    self._highest_prices.pop(trade_id, None)
-                    return {
-                        "trade_id": trade_id,
-                        "token_symbol": trade["token_symbol"],
-                        "token_address": trade["token_address"],
-                        "entry_price": trade["entry_price"],
-                        "exit_price": cur_price,
-                        "pnl_usd": pnl_usd,
-                        "pnl_pct": pnl_pct,
-                        "status": "CLOSED_MANUAL",
-                        "position_size": trade["position_size_usd"],
-                        "trader_name": trade.get("display_name", "Unknown"),
-                    }
-            except Exception:
-                pass
-        return closed
+# The class was named PaperTrader while it executed real money. Keep the old name as an
+# alias so existing imports keep working, but the real name is TradeEngine.
+PaperTrader = TradeEngine

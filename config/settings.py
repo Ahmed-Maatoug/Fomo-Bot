@@ -1,70 +1,317 @@
+"""
+FOMO Copy Trading Bot — Configuration
+
+Every risk parameter the bot obeys is here. Where a value matters for safety the
+comment says what happens if you change it.
+"""
+
 import os
+
 from dotenv import load_dotenv
 
 load_dotenv()
 
-# Telegram Bot Token (from @BotFather)
+
+def _f(name: str, default: str) -> float:
+    try:
+        return float(os.getenv(name, default))
+    except (TypeError, ValueError):
+        return float(default)
+
+
+def _i(name: str, default: str) -> int:
+    try:
+        return int(float(os.getenv(name, default)))
+    except (TypeError, ValueError):
+        return int(float(default))
+
+
+def _b(name: str, default: str = "false") -> bool:
+    return os.getenv(name, default).strip().lower() in ("1", "true", "yes", "on")
+
+
+# ──────────────────────────────────────────────
+#  Telegram
+# ──────────────────────────────────────────────
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
-TELEGRAM_ADMIN_CHAT_ID = int(os.getenv("TELEGRAM_ADMIN_CHAT_ID", "0"))
+TELEGRAM_ADMIN_CHAT_ID = _i("TELEGRAM_ADMIN_CHAT_ID", "0")
 VIP_CHANNEL_ID = os.getenv("VIP_CHANNEL_ID", "").strip()
 
-# Wallet & Execution Mode
+# Extra user IDs allowed to run commands (comma separated). The admin is always allowed.
+EXTRA_ADMIN_IDS = [
+    int(x) for x in os.getenv("EXTRA_ADMIN_IDS", "").replace(" ", "").split(",")
+    if x.strip().lstrip("-").isdigit()
+]
+
+# ──────────────────────────────────────────────
+#  Wallet & execution mode
+# ──────────────────────────────────────────────
 TRADING_MODE = os.getenv("TRADING_MODE", "PAPER").upper()
 SOLANA_WALLET_ADDRESS = os.getenv("SOLANA_WALLET_ADDRESS", "")
 SOLANA_PRIVATE_KEY = os.getenv("SOLANA_PRIVATE_KEY", "")
+SOLANA_RPC_URL = os.getenv("SOLANA_RPC_URL", "")
 EVM_WALLET_ADDRESS = os.getenv("EVM_WALLET_ADDRESS", "")
 EVM_PRIVATE_KEY = os.getenv("EVM_PRIVATE_KEY", "")
 
-# Channels/Groups to monitor (comma-separated channel usernames or IDs)
 MONITORED_CHANNELS = [ch.strip() for ch in os.getenv("MONITORED_CHANNELS", "").split(",") if ch.strip()]
 
-# Trading Settings
-PAPER_TRADING_BALANCE = float(os.getenv("PAPER_TRADING_BALANCE", "100"))
-MAX_POSITION_SIZE_PCT = float(os.getenv("MAX_POSITION_SIZE_PCT", "5"))
-MAX_RISK_PER_TRADE_PCT = float(os.getenv("MAX_RISK_PER_TRADE_PCT", "2"))
-DEFAULT_STOP_LOSS_PCT = float(os.getenv("DEFAULT_STOP_LOSS_PCT", "12"))
-DEFAULT_TAKE_PROFIT_PCT = float(os.getenv("DEFAULT_TAKE_PROFIT_PCT", "30"))
-MAX_OPEN_POSITIONS = int(os.getenv("MAX_OPEN_POSITIONS", "5"))
-MIN_LIQUIDITY_USD = float(os.getenv("MIN_LIQUIDITY_USD", "10000"))
+# ──────────────────────────────────────────────
+#  Capital & position sizing
+# ──────────────────────────────────────────────
+PAPER_TRADING_BALANCE = _f("PAPER_TRADING_BALANCE", "100")
 
-# Trailing Stop & Advanced Risk Management
-TRAILING_STOP_ACTIVATION_PCT = float(os.getenv("TRAILING_STOP_ACTIVATION_PCT", "10"))
-TRAILING_STOP_DISTANCE_PCT = float(os.getenv("TRAILING_STOP_DISTANCE_PCT", "5"))
-MAX_DAILY_LOSS_PCT = float(os.getenv("MAX_DAILY_LOSS_PCT", "8"))
-POSITION_TIMEOUT_HOURS = float(os.getenv("POSITION_TIMEOUT_HOURS", "6"))
+# In LIVE mode the book is seeded from the real on-chain USDC balance instead of the
+# paper figure. Leaving this on is strongly recommended: a fresh DB on an ephemeral
+# disk would otherwise seed $100 against whatever the wallet really holds, and position
+# sizing is a percentage of that number.
+SEED_BALANCE_FROM_CHAIN = _b("SEED_BALANCE_FROM_CHAIN", "true")
 
-# Optimizations: Chain Filtering & Spike Protection
-ALLOWED_CHAINS = os.getenv("ALLOWED_CHAINS", "solana,base,bsc,robinhood,ethereum").lower()
-MAX_5M_SPIKE_PCT = float(os.getenv("MAX_5M_SPIKE_PCT", "45.0"))
+MAX_POSITION_SIZE_PCT = _f("MAX_POSITION_SIZE_PCT", "5")
+MAX_RISK_PER_TRADE_PCT = _f("MAX_RISK_PER_TRADE_PCT", "2")
+MAX_OPEN_POSITIONS = _i("MAX_OPEN_POSITIONS", "5")
 
-# Optimizations: Trader Reputation & Cooldown
-TRADER_COOLDOWN_LOSSES = int(os.getenv("TRADER_COOLDOWN_LOSSES", "2"))
-TRADER_COOLDOWN_HOURS = float(os.getenv("TRADER_COOLDOWN_HOURS", "24.0"))
+# Hard dollar ceiling per position, independent of any percentage maths. This is the
+# backstop that would have prevented the $96 all-in trade: even with a corrupted book
+# balance, no single position can exceed this.
+MAX_POSITION_SIZE_USD = _f("MAX_POSITION_SIZE_USD", "15")
+MIN_POSITION_SIZE_USD = _f("MIN_POSITION_SIZE_USD", "2")
 
-# Optimizations: 3-Tier Take-Profit (Scale-Out)
-TIERED_TP1_PCT = float(os.getenv("TIERED_TP1_PCT", "20.0"))
-TIERED_TP1_SELL_RATIO = float(os.getenv("TIERED_TP1_SELL_RATIO", "0.40"))  # Sell 40% at +20% & move SL to Breakeven
-TIERED_TP2_PCT = float(os.getenv("TIERED_TP2_PCT", "45.0"))
-TIERED_TP2_SELL_RATIO = float(os.getenv("TIERED_TP2_SELL_RATIO", "0.50"))  # Sell 50% of remaining (30% of total) at +45% & trail SL to +15%
-TIERED_TP3_PCT = float(os.getenv("TIERED_TP3_PCT", "80.0"))               # Full TP on runner at +80% (or trail higher)
+# Never deploy more than this share of the book at once.
+MAX_TOTAL_EXPOSURE_PCT = _f("MAX_TOTAL_EXPOSURE_PCT", "60")
 
-# Trader Trust Score Thresholds
-MIN_SIGNALS_FOR_SCORING = int(os.getenv("MIN_SIGNALS_FOR_SCORING", "5"))
-MIN_TRUST_SCORE_TO_COPY = float(os.getenv("MIN_TRUST_SCORE_TO_COPY", "60"))
+# ──────────────────────────────────────────────
+#  Stops, targets & the scale-out ladder
+# ──────────────────────────────────────────────
+# Stop distances by trader quality. Widened in v3.1 — see RiskManager._sl_percentage.
+# Median absolute move on these tokens is 11.1% (6h) / 23.4% (24h), so a 10-18% stop was
+# inside the noise. Risk-based sizing keeps dollar risk per trade constant.
+STOP_LOSS_ELITE_PCT = _f("STOP_LOSS_ELITE_PCT", "20")    # score >= 90
+STOP_LOSS_STRONG_PCT = _f("STOP_LOSS_STRONG_PCT", "23")  # score >= 80
+STOP_LOSS_GOOD_PCT = _f("STOP_LOSS_GOOD_PCT", "26")      # score >= 70
+STOP_LOSS_DECENT_PCT = _f("STOP_LOSS_DECENT_PCT", "30")  # score >= 60
+DEFAULT_STOP_LOSS_PCT = _f("DEFAULT_STOP_LOSS_PCT", "25")
+DEFAULT_TAKE_PROFIT_PCT = _f("DEFAULT_TAKE_PROFIT_PCT", "30")
 
-# FOMO Family API (fomoapi.io)
+TIERED_TP1_PCT = _f("TIERED_TP1_PCT", "20.0")
+TIERED_TP1_SELL_RATIO = _f("TIERED_TP1_SELL_RATIO", "0.40")   # bank 40%, SL -> breakeven
+TIERED_TP2_PCT = _f("TIERED_TP2_PCT", "45.0")
+TIERED_TP2_SELL_RATIO = _f("TIERED_TP2_SELL_RATIO", "0.30")   # bank another 30% of the ORIGINAL
+TIERED_TP3_PCT = _f("TIERED_TP3_PCT", "150.0")                # close the runner
+TP2_LOCK_PROFIT_PCT = _f("TP2_LOCK_PROFIT_PCT", "15.0")       # SL after TP2
+
+# Trailing stop. CRITICAL: the trail only engages AFTER TP1 has banked. Previously it
+# activated at +10% while TP1 sat at +20% and the SL check ran first, so any 5% retrace
+# closed the whole position before the ladder could fire — not one trade in the entire
+# history ever scaled out. Keep the activation above TIERED_TP1_PCT.
+TRAIL_ACTIVATION_AFTER_TP1_PCT = _f("TRAIL_ACTIVATION_AFTER_TP1_PCT", "28.0")
+TRAIL_DISTANCE_AFTER_TP1_PCT = _f("TRAIL_DISTANCE_AFTER_TP1_PCT", "12.0")
+TRAIL_DISTANCE_AFTER_TP2_PCT = _f("TRAIL_DISTANCE_AFTER_TP2_PCT", "25.0")
+
+# Legacy names kept so older code/scripts don't break.
+TRAILING_STOP_ACTIVATION_PCT = TRAIL_ACTIVATION_AFTER_TP1_PCT
+TRAILING_STOP_DISTANCE_PCT = TRAIL_DISTANCE_AFTER_TP1_PCT
+
+# Measured: the whales this bot copies hold for a median of 53.7h (sampled across
+# @DumbCrayonEater 305h, @Chubbi230 150h, @macdegods 61h, @CryptoKaleo 46h,
+# @0xLingard 43h, @RareDualJay 28h). A 6h timeout force-sold every position long before
+# the trade it was copying had played out. On the measured sample, extending the hold
+# raised expectancy from +5.1% to +12.6% per trade.
+# This is now a BACKSTOP: the primary exit is the whale's own sell (MIRROR_WHALE_SELLS),
+# then the ladder, then the trailing stop.
+POSITION_TIMEOUT_HOURS = _f("POSITION_TIMEOUT_HOURS", "48")
+
+# ──────────────────────────────────────────────
+#  Killswitches  (these now actually run — see RiskManager.should_take_trade)
+# ──────────────────────────────────────────────
+MAX_DAILY_LOSS_PCT = _f("MAX_DAILY_LOSS_PCT", "8")
+MAX_CONSECUTIVE_LOSSES = _i("MAX_CONSECUTIVE_LOSSES", "6")
+# Stop trading entirely if the book falls this far below its starting value.
+MAX_DRAWDOWN_PCT = _f("MAX_DRAWDOWN_PCT", "25")
+AUTO_HALT_ON_DAILY_LOSS = _b("AUTO_HALT_ON_DAILY_LOSS", "true")
+
+# ──────────────────────────────────────────────
+#  Execution (Solana / Jupiter)
+# ──────────────────────────────────────────────
+ENTRY_SLIPPAGE_BPS = _i("ENTRY_SLIPPAGE_BPS", "250")
+EXIT_SLIPPAGE_BPS = _i("EXIT_SLIPPAGE_BPS", "500")
+
+# Native SOL is required for gas. Below GAS_FLOOR_SOL the bot converts a little USDC
+# into SOL automatically. Without this the wallet strands itself: it ends up unable to
+# pay the ~0.00149 SOL rent to open a token account, so every new-token buy fails.
+GAS_FLOOR_SOL = _f("GAS_FLOOR_SOL", "0.012")
+GAS_TARGET_SOL = _f("GAS_TARGET_SOL", "0.035")
+GAS_TOPUP_MAX_USDC = _f("GAS_TOPUP_MAX_USDC", "6.0")
+AUTO_RECLAIM_RENT = _b("AUTO_RECLAIM_RENT", "true")
+# Solana charges a REFUNDABLE ~0.00149 SOL (~$0.18) deposit to create a token account,
+# and selling out leaves the empty account — and the deposit — behind. On a $5 position
+# that is 3.8% of the trade sitting locked. Reclaim it as soon as enough accounts have
+# accumulated to be worth one transaction, rather than waiting until gas runs dry: the
+# deposit then recycles into the next buy instead of being a permanent leak.
+RECLAIM_WHEN_EMPTY_ACCOUNTS = _i("RECLAIM_WHEN_EMPTY_ACCOUNTS", "8")
+
+# ──────────────────────────────────────────────
+#  Token safety (all fail CLOSED — a failed check blocks the trade)
+# ──────────────────────────────────────────────
+MIN_LIQUIDITY_USD = _f("MIN_LIQUIDITY_USD", "25000")
+MAX_5M_SPIKE_PCT = _f("MAX_5M_SPIKE_PCT", "45.0")
+# Reject if our position would be a large share of pool liquidity (we'd move the price).
+MAX_POSITION_PCT_OF_LIQUIDITY = _f("MAX_POSITION_PCT_OF_LIQUIDITY", "0.5")
+REQUIRE_PRICE_CONSENSUS = _b("REQUIRE_PRICE_CONSENSUS", "true")
+PRICE_CONSENSUS_TOLERANCE_PCT = _f("PRICE_CONSENSUS_TOLERANCE_PCT", "12.0")
+
+# ──────────────────────────────────────────────
+#  Copy-trade sourcing
+# ──────────────────────────────────────────────
 FOMO_API_KEY = os.getenv("FOMO_API_KEY", "")
+
+# Only copy a whale entry this fresh. Measured on the live API: the /v2/alerts feed runs
+# 15s behind on the free plan with a median alert age around 4 minutes, so this window is
+# achievable. The old per-trader /positions endpoint, by contrast, returned positions whose
+# median age was HOURS — of 1,391 sampled open positions, zero were under an hour old.
+# That is why the old bot was buying whale exit liquidity.
+MAX_SIGNAL_AGE_SECONDS = _f("MAX_SIGNAL_AGE_SECONDS", "900")      # 15 minutes
+
+# Signal source. The alerts feed is the only endpoint that reports FRESH entries.
+#
+# CREDIT BUDGET — measured from the live API catalog on 2026-10-02:
+#   free tier         250,000 credits/month  (~8,300/day) and 20 requests/minute
+#   /v2/alerts        125 credits per call
+#   /v2/leaderboard/* 250 credits per call (per window)
+#   /v2/users/{h}     2,500 credits per resolved handle
+#
+# Polling /v2/alerts once a minute would cost 180,000 credits/day and exhaust the
+# MONTHLY budget in under two days. So the WEBSOCKET is the primary signal path (a
+# persistent push connection, 15s delayed on the free plan) and the REST feed is only a
+# low-frequency safety net for websocket downtime. Raise these intervals, or upgrade the
+# FOMO plan, if you want faster polling — upgrading that plan is probably the single
+# highest-leverage spend for this bot.
+USE_ALERT_FEED = _b("USE_ALERT_FEED", "true")
+ALERT_FEED_LIMIT = _i("ALERT_FEED_LIMIT", "100")
+# Seconds between REST polls of /v2/alerts. 7200 = 12/day = 1,500 credits/day.
+ALERT_POLL_INTERVAL_SECONDS = _f("ALERT_POLL_INTERVAL_SECONDS", "7200")
+# Prefer the websocket; only poll REST when the socket is down or on the interval above.
+PREFER_WEBSOCKET = _b("PREFER_WEBSOCKET", "true")
+
+# Which leaderboard windows to fetch, and how often. Each window is a separate 250-credit
+# call, so 2 windows every 12h ≈ 1,000 credits/day.
+LEADERBOARD_WINDOWS = [
+    w.strip() for w in os.getenv("LEADERBOARD_WINDOWS", "24h,7d,30d,all").split(",") if w.strip()
+]
+
+# Only 8% of traders appearing in the alerts feed are on any leaderboard (measured), so
+# requiring leaderboard membership rejects ~92% of live signals. When we see a qualifying
+# alert from an unknown trader we can resolve them via /v2/users/{handle} and cache the
+# result permanently — but that costs 2,500 credits, so it is strictly budgeted per day.
+RESOLVE_UNKNOWN_TRADERS = _b("RESOLVE_UNKNOWN_TRADERS", "true")
+MAX_TRADER_RESOLUTIONS_PER_DAY = _i("MAX_TRADER_RESOLUTIONS_PER_DAY", "1")
+
+# Allow copying a trader we could NOT verify, on signal strength alone.
+# OFF by default: without a skill filter you are copying strangers, which is exactly the
+# hole that made the old trust score meaningless.
+ALLOW_UNVERIFIED_TRADERS = _b("ALLOW_UNVERIFIED_TRADERS", "false")
+
+# Mirror the whale's EXIT as well as their entry. Without this the bot copies entries and
+# then applies its own invented exit ladder — a different strategy with different
+# expectancy from the trader it claims to be copying.
+MIRROR_WHALE_SELLS = _b("MIRROR_WHALE_SELLS", "true")
+# Only mirror a sell if the whale's realized size is at least this fraction of what they
+# bought, so a tiny partial trim does not dump our whole position.
+MIRROR_SELL_MIN_FRACTION = _f("MIRROR_SELL_MIN_FRACTION", "0.25")
+# How many leaderboard traders to poll per cycle, and how often to refresh the board.
+TRADER_BATCH_SIZE = _i("TRADER_BATCH_SIZE", "8")
+# 12h x 2 windows = 4 calls/day = 1,000 credits/day. Leaderboards barely move.
+LEADERBOARD_REFRESH_SECONDS = _f("LEADERBOARD_REFRESH_SECONDS", "43200")
+SCAN_INTERVAL_SECONDS = _f("SCAN_INTERVAL_SECONDS", "60")
+POSITION_CHECK_INTERVAL_SECONDS = _f("POSITION_CHECK_INTERVAL_SECONDS", "5")
+# 5 minutes. On a host without a persistent disk (Render free tier) a restart wipes the
+# DB, and this loop is what re-adopts the orphaned positions and puts stop losses back on
+# them. Recovery speed is the limit on how long real money sits unmanaged.
+RECONCILE_INTERVAL_SECONDS = _f("RECONCILE_INTERVAL_SECONDS", "300")
+RECONCILE_MIN_TRADE_AGE_SEC = _f("RECONCILE_MIN_TRADE_AGE_SEC", "90")
+
+# Minimum conviction from the whale: ignore positions smaller than this in USD, they
+# are usually dust tests rather than real calls.
+MIN_WHALE_COST_BASIS_USD = _f("MIN_WHALE_COST_BASIS_USD", "500")
+# Scale our size by the whale's conviction (their cost basis relative to this anchor).
+WHALE_CONVICTION_ANCHOR_USD = _f("WHALE_CONVICTION_ANCHOR_USD", "25000")
+
+ALLOWED_CHAINS = os.getenv("ALLOWED_CHAINS", "solana").lower()
+# LIVE execution only exists for Solana. Leave this on so a non-Solana signal can never
+# be "opened" against a wallet that cannot trade it.
+LIVE_SOLANA_ONLY = _b("LIVE_SOLANA_ONLY", "true")
+
+TRADER_COOLDOWN_LOSSES = _i("TRADER_COOLDOWN_LOSSES", "2")
+TRADER_COOLDOWN_HOURS = _f("TRADER_COOLDOWN_HOURS", "24.0")
+TOKEN_COOLDOWN_HOURS = _f("TOKEN_COOLDOWN_HOURS", "24.0")
+
+MIN_SIGNALS_FOR_SCORING = _i("MIN_SIGNALS_FOR_SCORING", "5")
+MIN_TRUST_SCORE_TO_COPY = _f("MIN_TRUST_SCORE_TO_COPY", "60")
+
 TRUST_SCORE_WIN_RATE_WEIGHT = 0.4
 TRUST_SCORE_AVG_RETURN_WEIGHT = 0.3
 TRUST_SCORE_CONSISTENCY_WEIGHT = 0.2
 TRUST_SCORE_RECENCY_WEIGHT = 0.1
 
-# Market Data
+# ──────────────────────────────────────────────
+#  Paper-mode realism
+# ──────────────────────────────────────────────
+# Applied ONLY in paper mode. It used to be applied to live fills too, which stored a
+# random number as the entry price of a real position.
+PAPER_SLIPPAGE_MIN_PCT = _f("PAPER_SLIPPAGE_MIN_PCT", "0.8")
+PAPER_SLIPPAGE_MAX_PCT = _f("PAPER_SLIPPAGE_MAX_PCT", "3.0")
+# Round-trip cost charged against paper trades so simulated results are not optimistic.
+PAPER_FEE_PCT_PER_SIDE = _f("PAPER_FEE_PCT_PER_SIDE", "0.35")
+
+# ──────────────────────────────────────────────
+#  Misc
+# ──────────────────────────────────────────────
 DEXSCREENER_API_BASE = "https://api.dexscreener.com/latest"
 PRICE_CHECK_INTERVALS = [300, 900, 3600, 14400, 86400]
-
-# Database
 DATABASE_PATH = os.getenv("DATABASE_PATH", "data/fomo_bot.db")
-
-# Chains
 SUPPORTED_CHAINS = ["solana", "ethereum", "bsc", "base", "arbitrum"]
+LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
+
+
+def validate() -> list[str]:
+    """
+    Pre-flight configuration check. Returns a list of fatal problems.
+    Called at startup so a misconfigured LIVE deployment refuses to trade rather than
+    discovering the problem with real money.
+    """
+    errors = []
+    warnings = []
+
+    if not TELEGRAM_BOT_TOKEN:
+        errors.append("TELEGRAM_BOT_TOKEN is not set.")
+    if not TELEGRAM_ADMIN_CHAT_ID:
+        errors.append(
+            "TELEGRAM_ADMIN_CHAT_ID is not set. Every command would be unauthenticated "
+            "and notifications would go nowhere."
+        )
+
+    if TRADING_MODE not in ("PAPER", "LIVE"):
+        errors.append(f"TRADING_MODE must be PAPER or LIVE, got '{TRADING_MODE}'.")
+
+    if TRADING_MODE == "LIVE":
+        if not SOLANA_PRIVATE_KEY:
+            errors.append("TRADING_MODE=LIVE but SOLANA_PRIVATE_KEY is empty.")
+        if not SOLANA_WALLET_ADDRESS:
+            errors.append("TRADING_MODE=LIVE but SOLANA_WALLET_ADDRESS is empty.")
+        if MAX_POSITION_SIZE_USD <= 0:
+            errors.append("MAX_POSITION_SIZE_USD must be > 0 in LIVE mode.")
+
+    if TIERED_TP1_PCT >= TIERED_TP2_PCT or TIERED_TP2_PCT >= TIERED_TP3_PCT:
+        errors.append("Take-profit tiers must increase: TP1 < TP2 < TP3.")
+    if TRAIL_ACTIVATION_AFTER_TP1_PCT <= TIERED_TP1_PCT:
+        warnings.append(
+            f"TRAIL_ACTIVATION_AFTER_TP1_PCT ({TRAIL_ACTIVATION_AFTER_TP1_PCT}) is not above "
+            f"TIERED_TP1_PCT ({TIERED_TP1_PCT}); the trail may pre-empt the ladder."
+        )
+    if TIERED_TP1_SELL_RATIO + TIERED_TP2_SELL_RATIO >= 1.0:
+        errors.append("TIERED_TP1_SELL_RATIO + TIERED_TP2_SELL_RATIO must be < 1.0.")
+    if MIN_POSITION_SIZE_USD > MAX_POSITION_SIZE_USD:
+        errors.append("MIN_POSITION_SIZE_USD cannot exceed MAX_POSITION_SIZE_USD.")
+    if GAS_FLOOR_SOL >= GAS_TARGET_SOL:
+        errors.append("GAS_TARGET_SOL must be above GAS_FLOOR_SOL.")
+
+    return errors + [f"(warning) {w}" for w in warnings]

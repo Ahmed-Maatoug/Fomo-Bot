@@ -178,6 +178,17 @@ class CopyEngine:
                 take_profit_price=take_profit
             )
 
+            # A failed/aborted execution returns 0 or None. The old code reported
+            # TRADE_OPENED regardless, so the operator was told trades had opened that
+            # had no DB row and no on-chain existence.
+            if not trade_id:
+                result["action"] = "REJECTED"
+                result["details"] = (
+                    "Execution did not complete — no position was opened and no funds moved."
+                )
+                logger.warning("Execution failed for %s; no position opened", token_symbol)
+                return result
+
             result["action"] = "TRADE_OPENED"
             result["trade_id"] = trade_id
             result["details"] = (

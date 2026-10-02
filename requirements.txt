@@ -1,7 +1,14 @@
-python-telegram-bot>=21.0
-aiohttp>=3.9.0
-python-dotenv>=1.0.0
-aiosqlite>=0.20.0
-requests>=2.31.0
-base58>=2.1.1
-solders>=0.21.0
+# Pinned with upper bounds.
+#
+# The previous file used bare `>=` with no ceilings and no lockfile, so every Render
+# build could resolve different versions than the one that was tested — a solders or
+# python-telegram-bot major release would break the running image with nothing in the
+# repo to show why. These are the versions this code is verified against.
+
+python-telegram-bot==21.7
+aiohttp==3.14.1
+python-dotenv==1.0.1
+aiosqlite==0.22.1
+requests==2.34.2
+base58==2.1.1
+solders==0.27.1

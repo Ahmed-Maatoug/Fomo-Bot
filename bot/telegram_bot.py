@@ -36,6 +36,29 @@ class TelegramControlBot:
         self.token_checker = None
         self.signal_parser = None
         self.risk_manager = None
+        self.solana_trader = None
+        self.auto_trader = None
+
+    async def _sol_price(self) -> float:
+        """
+        Live SOL/USD. Replaces the hardcoded 117.0 literal that appeared in five places
+        and silently mispriced every SOL-denominated figure shown to the operator.
+        """
+        try:
+            if self.market_data:
+                p = await self.market_data.get_sol_price_usd()
+                if p and p > 0:
+                    return float(p)
+        except Exception:
+            pass
+        try:
+            if self.solana_trader:
+                p = await self.solana_trader.get_sol_price_usd()
+                if p and p > 0:
+                    return float(p)
+        except Exception:
+            pass
+        return 0.0
 
     def set_event_callback(self):
         """
@@ -343,11 +366,14 @@ class TelegramControlBot:
 
                 # Fetch on-chain SOL & USDC balance if Solana wallet
                 on_chain_str = ""
-                if wallet["chain"].lower() == "solana" and hasattr(self, "solana_trader") and self.solana_trader:
+                sol_bal = 0.0
+                usdc_bal = 0.0
+                sol_usd = 0.0
+                if wallet["chain"].lower() == "solana" and getattr(self, "solana_trader", None):
                     try:
-                        sol_bal = await self.solana_trader.get_sol_balance(wallet["address"])
-                        usdc_bal = await self.solana_trader.get_usdc_balance(wallet["address"])
-                        sol_usd = sol_bal * 117.0
+                        sol_bal = await self.solana_trader.get_sol_balance(wallet["address"]) or 0.0
+                        usdc_bal = await self.solana_trader.get_usdc_balance(wallet["address"]) or 0.0
+                        sol_usd = sol_bal * (await self._sol_price())
                         on_chain_str = f"💰 <b>On-Chain Funds:</b> <b>{sol_bal:.4f} SOL</b> (~${sol_usd:,.2f}) | <b>${usdc_bal:.2f} USDC</b>\n"
                     except Exception:
                         pass
@@ -990,6 +1016,26 @@ class TelegramControlBot:
         except Exception as e:
             await update.message.reply_text(f"Error: {e}")
 
+    async def notify_admin(self, html: str) -> bool:
+        """
+        Push a plain message to the operator. Used by the background keepers (gas,
+        reconciliation) so operational problems reach a human instead of only the log,
+        which on Render is ephemeral and rarely read.
+        """
+        if not self.app or not settings.TELEGRAM_ADMIN_CHAT_ID:
+            return False
+        try:
+            await self.app.bot.send_message(
+                chat_id=settings.TELEGRAM_ADMIN_CHAT_ID,
+                text=html,
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+            )
+            return True
+        except Exception as e:
+            logger.error("notify_admin failed: %s", e)
+            return False
+
     async def send_trade_close_notification(self, closed_trade: dict) -> None:
         """Send notification when a trade is closed by SL/TP."""
         if not self.app or not settings.TELEGRAM_ADMIN_CHAT_ID:
@@ -1397,7 +1443,7 @@ class TelegramControlBot:
                 await status_msg.edit_text(
                     f"✅ <b>WITHDRAWAL SUCCESSFUL!</b> 🚀\n━━━━━━━━━━━━━━━━━━━━━\n\n"
                     f"👤 <b>Account:</b> {target_name}\n"
-                    f"💸 <b>Sent:</b> <b>{sent:.4f} SOL (~${sent * 117.0:.2f})</b>\n"
+                    f"💸 <b>Sent:</b> <b>{sent:.4f} SOL (~${sent * (await self._sol_price()):.2f})</b>\n"
                     f"📥 <b>To Address:</b> <code>{dest_addr}</code>\n"
                     f"💼 <b>Remaining Balance:</b> {rem:.4f} SOL\n\n"
                     f"🔗 <b>Solscan:</b> <a href=\"{solscan_url}\">View on Solscan</a>\n"
@@ -1413,3 +1459,269 @@ class TelegramControlBot:
         except Exception as e:
             await status_msg.edit_text(f"❌ Error executing withdrawal: {e}")
 
+
+    # ══════════════════════════════════════════════════════════════════
+    #  Operator controls (v3)
+    #
+    #  The bot previously had NO way to stop itself: no /halt, /pause or /panic, and
+    #  MAX_DAILY_LOSS_PCT was never enforced anywhere. The human's only window into the
+    #  system could not actually stop it. These commands close that gap.
+    # ══════════════════════════════════════════════════════════════════
+
+    async def _cmd_halt(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Stop opening new positions immediately. Existing positions are still managed."""
+        reason = " ".join(context.args) if context.args else "halted manually by operator"
+        await self.db.set_halted(True, reason)
+        await update.message.reply_text(
+            "🛑 <b>TRADING HALTED</b>\n━━━━━━━━━━━━━━━━━━━━━\n\n"
+            f"<b>Reason:</b> {reason}\n\n"
+            "• No new positions will be opened\n"
+            "• Open positions ARE still monitored and will still hit SL/TP\n"
+            "• This survives restarts\n\n"
+            "Use <code>/resume</code> to start trading again.",
+            parse_mode=ParseMode.HTML,
+        )
+
+    async def _cmd_resume(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Resume opening new positions."""
+        was = await self.db.is_halted()
+        prev = await self.db.get_state("halt_reason", "")
+        await self.db.set_halted(False, "resumed by operator")
+        await update.message.reply_text(
+            "▶️ <b>TRADING RESUMED</b>\n━━━━━━━━━━━━━━━━━━━━━\n\n"
+            + (f"Previously halted because: {prev}\n\n" if was and prev else "")
+            + "The auto-trader will consider new positions on its next scan.",
+            parse_mode=ParseMode.HTML,
+        )
+
+    async def _cmd_risk(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Show every live risk limit and how close we are to each."""
+        if not self.risk_manager:
+            await update.message.reply_text("Risk manager not available.")
+            return
+        s = await self.risk_manager.risk_snapshot()
+
+        def bar(used, limit):
+            if limit <= 0:
+                return "n/a"
+            pct = max(0.0, min(1.0, used / limit))
+            filled = int(pct * 10)
+            return ("#" * filled) + ("." * (10 - filled)) + f" {pct * 100:.0f}%"
+
+        halt_line = (f"🛑 <b>HALTED</b> — {s['halt_reason']}\n\n" if s["halted"]
+                     else "✅ <b>Active</b>\n\n")
+
+        await update.message.reply_text(
+            "🛡 <b>RISK STATUS</b>\n━━━━━━━━━━━━━━━━━━━━━\n\n"
+            + halt_line
+            + f"<b>Equity:</b> ${s['equity']:,.2f}  "
+              f"(free ${s['balance']:,.2f} + deployed ${s['allocated']:,.2f})\n\n"
+            + f"<b>Positions:</b> {s['open_positions']}/{s['max_positions']}\n"
+              f"  <code>{bar(s['open_positions'], s['max_positions'])}</code>\n\n"
+            + f"<b>Exposure:</b> {s['exposure_pct']:.1f}% / {s['max_exposure_pct']:.0f}%\n"
+              f"  <code>{bar(s['exposure_pct'], s['max_exposure_pct'])}</code>\n\n"
+            + f"<b>Daily PnL:</b> ${s['daily_pnl']:+,.2f}  "
+              f"(auto-halt at -${s['daily_loss_limit']:,.2f})\n"
+              f"  <code>{bar(abs(min(0, s['daily_pnl'])), s['daily_loss_limit'])}</code>\n\n"
+            + f"<b>Drawdown:</b> {s['drawdown_pct']:.1f}% / {s['max_drawdown_pct']:.0f}%\n"
+              f"  <code>{bar(s['drawdown_pct'], s['max_drawdown_pct'])}</code>\n\n"
+            + f"<b>Consecutive losses:</b> {s['consecutive_losses']}/{s['max_consecutive_losses']}\n\n"
+            + f"<b>Max per position:</b> ${s['max_position_usd']:,.2f} <i>(hard dollar cap)</i>",
+            parse_mode=ParseMode.HTML,
+        )
+
+    async def _cmd_reconcile(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Force the book to match the chain."""
+        msg = await update.message.reply_text("🔄 Reconciling book against on-chain state...")
+        try:
+            rep = await self.paper_trader.reconcile(fix_balance=True)
+        except Exception as e:
+            await msg.edit_text(f"❌ Reconcile failed: {e}")
+            return
+
+        lines = [
+            "🔄 <b>RECONCILIATION COMPLETE</b>\n━━━━━━━━━━━━━━━━━━━━━\n",
+            f"<b>Positions checked:</b> {rep['checked']}",
+            f"<b>Phantom positions closed:</b> {rep['phantom_closed']}",
+            f"<b>Orphan holdings found:</b> {rep['orphans']}",
+        ]
+        if rep.get("balance_adjusted"):
+            b = rep["balance_adjusted"]
+            lines.append(f"<b>Book balance corrected:</b> ${b['from']:,.2f} -> ${b['to']:,.2f}")
+        if rep.get("notes"):
+            lines.append("\n<b>Details:</b>")
+            lines += [f"• {n}" for n in rep["notes"][:12]]
+        if rep.get("errors"):
+            lines.append("\n<b>Errors:</b>")
+            lines += [f"• {e}" for e in rep["errors"][:6]]
+        if not rep["checked"] and not rep.get("notes"):
+            lines.append("\nNothing to reconcile — book and chain agree.")
+
+        await msg.edit_text("\n".join(lines), parse_mode=ParseMode.HTML)
+
+    async def _cmd_reclaim(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """
+        Close empty token accounts and recover their locked SOL rent.
+
+        Highest-ROI maintenance action available: the wallet had 34 dead accounts holding
+        ~0.0517 SOL, about 26x its entire spendable SOL balance — the difference between
+        "cannot open any new position" and "trades normally".
+        """
+        if not self.solana_trader or not settings.SOLANA_PRIVATE_KEY:
+            await update.message.reply_text("Live wallet not configured.")
+            return
+
+        msg = await update.message.reply_text("♻️ Scanning for empty token accounts...")
+        try:
+            empties = await self.solana_trader.list_empty_token_accounts(settings.SOLANA_WALLET_ADDRESS)
+            lam = sum(e["lamports"] for e in empties)
+            px = await self._sol_price()
+            if not empties:
+                await msg.edit_text("♻️ No empty token accounts to reclaim.")
+                return
+
+            await msg.edit_text(
+                f"♻️ Found <b>{len(empties)}</b> empty accounts holding "
+                f"<b>{lam / 1e9:.6f} SOL</b> (~${lam / 1e9 * px:.2f}).\n\nClosing them...",
+                parse_mode=ParseMode.HTML,
+            )
+            res = await self.solana_trader.close_empty_token_accounts(settings.SOLANA_PRIVATE_KEY)
+
+            if res.get("success"):
+                tx_lines = "\n".join(
+                    f"🔗 <a href=\"https://solscan.io/tx/{s}\">tx {s[:10]}...</a>"
+                    for s in res.get("signatures", [])[:4]
+                )
+                err_line = ("\n\n⚠️ " + "; ".join(res["errors"][:3])) if res.get("errors") else ""
+                await msg.edit_text(
+                    "♻️ <b>RENT RECLAIMED</b>\n━━━━━━━━━━━━━━━━━━━━━\n\n"
+                    f"<b>Accounts closed:</b> {res['closed']}/{res['found']}\n"
+                    f"<b>SOL recovered:</b> {res['reclaimed_sol']:.6f} "
+                    f"(~${res['reclaimed_sol'] * px:.2f})\n"
+                    f"<b>New SOL balance:</b> {res.get('sol_balance') or 0:.6f}\n\n"
+                    + tx_lines + err_line,
+                    parse_mode=ParseMode.HTML, disable_web_page_preview=True,
+                )
+            else:
+                await msg.edit_text(
+                    "❌ Could not reclaim rent:\n" + "; ".join(res.get("errors", ["unknown"]))
+                )
+        except Exception as e:
+            await msg.edit_text(f"❌ Reclaim failed: {e}")
+
+    async def _cmd_gas(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Show gas health, or top up with `/gas topup`."""
+        if not self.solana_trader:
+            await update.message.reply_text("Live wallet not configured.")
+            return
+        addr = settings.SOLANA_WALLET_ADDRESS
+        px = await self._sol_price()
+
+        if context.args and context.args[0].lower() in ("topup", "top-up", "fill"):
+            msg = await update.message.reply_text("⛽ Topping up gas (USDC -> SOL)...")
+            res = await self.solana_trader.ensure_gas(settings.SOLANA_PRIVATE_KEY)
+            if res.get("skipped"):
+                await msg.edit_text(
+                    f"⛽ No top-up needed — SOL balance {res.get('sol_balance') or 0:.6f} "
+                    f"is above the floor ({settings.GAS_FLOOR_SOL})."
+                )
+            elif res.get("success"):
+                await msg.edit_text(
+                    "⛽ <b>Gas topped up.</b>\nSOL balance now "
+                    f"<b>{res.get('sol_balance') or 0:.6f}</b>\n"
+                    f"🔗 <a href=\"{res.get('solscan_url', '')}\">view tx</a>",
+                    parse_mode=ParseMode.HTML, disable_web_page_preview=True,
+                )
+            else:
+                await msg.edit_text(f"❌ Gas top-up failed:\n{res.get('error')}")
+            return
+
+        sol = await self.solana_trader.get_sol_balance(addr)
+        usdc = await self.solana_trader.get_usdc_balance(addr)
+        probe = "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263"
+        gas = await self.solana_trader.gas_requirement_lamports(addr, probe)
+        empties = await self.solana_trader.list_empty_token_accounts(addr)
+        reclaimable = sum(e["lamports"] for e in empties) / 1e9
+
+        ok = "✅" if gas.get("ok") else "❌"
+        warn = (f"\n⚠️ {gas.get('reason')}\n" if not gas.get("ok") else "")
+        await update.message.reply_text(
+            "⛽ <b>GAS STATUS</b>\n━━━━━━━━━━━━━━━━━━━━━\n\n"
+            f"<b>SOL:</b> {sol if sol is not None else 0:.6f} (~${(sol or 0) * px:.2f})\n"
+            f"<b>USDC:</b> ${usdc:,.2f}\n\n"
+            f"<b>Spendable SOL:</b> {gas.get('spendable_lamports', 0) / 1e9:.6f}\n"
+            f"  <i>(on-chain minus the {gas.get('system_floor', 0) / 1e9:.6f} "
+            f"non-spendable rent floor)</i>\n"
+            f"<b>Needed for a new-token buy:</b> {gas.get('required_lamports', 0) / 1e9:.6f}\n"
+            f"  <i>(incl. {gas.get('ata_rent', 0) / 1e9:.6f} token-account rent)</i>\n\n"
+            f"{ok} <b>Can open new positions:</b> {'yes' if gas.get('ok') else 'NO'}\n"
+            + warn
+            + f"\n<b>Floor / target:</b> {settings.GAS_FLOOR_SOL} / {settings.GAS_TARGET_SOL} SOL\n"
+            f"<b>Reclaimable rent:</b> {reclaimable:.6f} SOL (~${reclaimable * px:.2f}) "
+            f"in {len(empties)} empty accounts\n\n"
+            "<code>/gas topup</code> to convert USDC into SOL now\n"
+            "<code>/reclaim</code> to recover the rent above",
+            parse_mode=ParseMode.HTML,
+        )
+
+    async def _cmd_truth(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """
+        The honest scoreboard: realized PnL measured from actual on-chain settlement
+        rather than from target prices.
+
+        The old reporting computed stop-loss PnL at the stop PRICE rather than the fill,
+        which is why every historical stop showed exactly -10.00% and every take-profit
+        exactly +35.00%. That is what produced a reported +13.2% against a real -$8.87.
+        """
+        perf = await self.db.get_realized_performance()
+        port = await self.db.get_portfolio()
+        px = await self._sol_price()
+        fee_usd = (perf.get("fees_sol") or 0) * px
+
+        lines = [
+            "📐 <b>HONEST PERFORMANCE</b>\n━━━━━━━━━━━━━━━━━━━━━\n",
+            f"<b>Closed trades:</b> {perf['closed']}  "
+            f"(<b>{perf['live_trades']}</b> on chain, "
+            f"{perf['closed'] - perf['live_trades']} paper)",
+            f"<b>Win rate:</b> {perf['win_rate']:.1f}%  ({perf['wins']} winners)",
+            f"<b>Open positions:</b> {perf['open_trades']}",
+            "",
+            "<b>-- Measured on chain --</b>",
+            f"USDC spent on entries:  ${perf['live_spent']:,.4f}",
+            f"USDC returned on exits: ${perf['live_received']:,.4f}",
+            f"<b>Net realized:</b> <b>${perf['live_realized_usd']:+,.4f}</b>",
+            f"Network fees paid: {perf['fees_sol']:.6f} SOL (~${fee_usd:,.2f})",
+            f"<b>After fees:</b> <b>${perf['live_realized_usd'] - fee_usd:+,.4f}</b>",
+            "",
+            "<b>-- Book --</b>",
+            f"Balance: ${port['current_balance']:,.2f} (started ${port['initial_balance']:,.2f})",
+            f"Recorded PnL: ${port['total_pnl_usd']:+,.2f}",
+        ]
+        if perf["needs_reconcile"]:
+            lines += ["", f"⚠️ <b>{perf['needs_reconcile']} position(s) need reconciliation.</b> "
+                          "Run <code>/reconcile</code>."]
+        if perf["live_trades"] == 0:
+            lines += ["", "<i>No on-chain trades settled yet — once they appear, the "
+                          "chain-measured figures above are the ones to trust.</i>"]
+
+        await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+
+    async def _cmd_ledger(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Append-only money trail: every credit and debit to the book."""
+        try:
+            n = int(context.args[0]) if context.args else 15
+        except (ValueError, IndexError):
+            n = 15
+        rows = await self.db.get_ledger(min(max(n, 1), 40))
+        if not rows:
+            await update.message.reply_text("Ledger is empty.")
+            return
+        out = ["🧾 <b>LEDGER</b> (newest first)\n━━━━━━━━━━━━━━━━━━━━━\n"]
+        for r in rows:
+            bal = f"${r['balance_after']:,.2f}" if r["balance_after"] is not None else "-"
+            detail = (f"\n   <i>{(r['detail'] or '')[:72]}</i>" if r.get("detail") else "")
+            out.append(
+                f"<code>{str(r['created_at'])[5:16]}</code> <b>{r['event']}</b> "
+                f"{r['delta_usd']:+,.2f} -> {bal}" + detail
+            )
+        await update.message.reply_text("\n".join(out), parse_mode=ParseMode.HTML)

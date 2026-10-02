@@ -1,82 +1,152 @@
 """
 FOMO Copy Trading Bot — Main Entry Point
-Runs the fully autonomous elite trader copy-trading system.
+
+Changes from the previous orchestrator, and why:
+
+  * AUTHORIZATION. 18 of 19 commands had no access control. `/test` executed a real
+    ~$2.73 buy (ignoring its own honeypot check), `/close` force-sold positions, and
+    `/setmode` / `/addwallet` wrote money config — all open to anyone who found the
+    bot's @username. Every handler is now wrapped in an admin guard at registration, so
+    there is exactly one place to get this right.
+
+  * RECONCILIATION LOOP. Nothing ever compared the book to the chain. A swap that failed
+    on chain left a phantom position whose fabricated PnL was credited to the real book —
+    the mechanism that inflated the balance ~26x and produced a 100%-of-capital trade.
+
+  * GAS KEEPER. The wallet had stranded itself with 0.00197 SOL, less than the rent for a
+    single token account, so every new-token buy failed silently. A keeper now reclaims
+    dead account rent and converts a little USDC to SOL when needed.
+
+  * BALANCE SEEDING. On a fresh DB (which Render's ephemeral disk forces on every deploy)
+    init_portfolio seeded $100 regardless of what the wallet really held, and position
+    sizing is a percentage of that number. In LIVE mode the book is now seeded from the
+    real on-chain USDC balance.
+
+  * STARTUP VALIDATION. A misconfigured LIVE deployment now refuses to trade instead of
+    discovering the problem with real money.
+
+  * The banner no longer always says "Mode: PAPER TRADING" while trading real money.
 """
 
 import asyncio
 import logging
 import os
 import sys
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timedelta, timezone
+from functools import wraps
 
 os.makedirs("data", exist_ok=True)
 
+from config import settings  # noqa: E402  (must load .env before anything reads it)
+
 logging.basicConfig(
-    level=logging.INFO,
+    level=getattr(logging, settings.LOG_LEVEL, logging.INFO),
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     datefmt="%Y-%m-%d %H:%M:%S",
     handlers=[
         logging.StreamHandler(sys.stdout),
         logging.FileHandler("data/fomo_bot.log", mode="a", encoding="utf-8"),
-    ]
+    ],
 )
+
+# httpx logs the full getUpdates URL at INFO, which writes the Telegram BOT TOKEN into
+# data/fomo_bot.log in plaintext. That is how the token in this repo's log leaked.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+logging.getLogger("telegram.ext.Updater").setLevel(logging.WARNING)
+logging.getLogger("aiohttp.access").setLevel(logging.WARNING)
+
 logger = logging.getLogger("FOMO")
 
-from config import settings
-from database.db import Database
-from core.market_data import MarketData
-from core.token_checker import TokenChecker
-from core.signal_parser import SignalParser
-from core.trader_scorer import TraderScorer
-from core.risk_manager import RiskManager
-from core.paper_trader import PaperTrader
-from core.copy_engine import CopyEngine
-from core.signal_listener import SignalListener
-from core.auto_trader import AutoTrader
-from core.solana_trader import SolanaLiveTrader
-from bot.telegram_bot import TelegramControlBot
+from aiohttp import web  # noqa: E402
+
+from bot.telegram_bot import TelegramControlBot  # noqa: E402
+from core.auto_trader import AutoTrader  # noqa: E402
+from core.copy_engine import CopyEngine  # noqa: E402
+from core.market_data import MarketData  # noqa: E402
+from core.paper_trader import TradeEngine  # noqa: E402
+from core.risk_manager import RiskManager  # noqa: E402
+from core.signal_listener import SignalListener  # noqa: E402
+from core.signal_parser import SignalParser  # noqa: E402
+from core.solana_trader import SolanaLiveTrader  # noqa: E402
+from core.token_checker import TokenChecker  # noqa: E402
+from core.trader_scorer import TraderScorer  # noqa: E402
+from database.db import Database  # noqa: E402
 
 
-BANNER = """
+def banner(live: bool) -> str:
+    mode = "LIVE TRADING — REAL ON-CHAIN SWAPS" if live else "PAPER TRADING — SIMULATED"
+    return f"""
 ===========================================================
-    FOMO COPY TRADING BOT
-    Copy Elite Traders | Auto Trade | Stay Profitable
-    
-    Mode: PAPER TRADING (Autonomous)
+    FOMO COPY TRADING BOT  v3.0
+    Copy Elite Traders | Verified Settlement | Hard Risk Caps
+
+    Mode: {mode}
 ===========================================================
 """
 
 
-async def auto_trade_loop(auto_trader: AutoTrader, notify_fn):
-    """Background: Every 3 minutes, scan for elite trader buys and copy them."""
-    logger.info("Auto-trader started (scans every 3 minutes)")
+# ──────────────────────────────────────────────
+#  Authorization
+# ──────────────────────────────────────────────
 
-    # Initial delay to let everything initialize
-    await asyncio.sleep(10)
+def admin_only(handler):
+    """
+    Reject commands from anyone but the configured admin.
+
+    Wrapping at registration means a newly added command is protected by default —
+    the previous per-handler approach left 18 of 19 commands wide open.
+    """
+    @wraps(handler)
+    async def guarded(update, context):
+        user = update.effective_user
+        chat = update.effective_chat
+        uid = user.id if user else None
+
+        allowed = {settings.TELEGRAM_ADMIN_CHAT_ID, *settings.EXTRA_ADMIN_IDS} - {0, None}
+        if uid not in allowed:
+            logger.warning(
+                "DENIED %s from user_id=%s (@%s) chat=%s",
+                getattr(update.message, "text", "?"), uid,
+                getattr(user, "username", "?"), getattr(chat, "id", "?"),
+            )
+            try:
+                await update.message.reply_text(
+                    "⛔ This bot is private and controls a live trading wallet.\n"
+                    "Your user ID is not authorized."
+                )
+            except Exception:
+                pass
+            return
+        return await handler(update, context)
+
+    return guarded
+
+
+# ──────────────────────────────────────────────
+#  Background loops
+# ──────────────────────────────────────────────
+
+async def auto_trade_loop(auto_trader: AutoTrader, notify_fn, db: Database):
+    interval = settings.SCAN_INTERVAL_SECONDS
+    logger.info("Auto-trader started (scan every %.0fs)", interval)
+    await asyncio.sleep(15)
 
     while True:
         try:
             actions = await auto_trader.run_scan()
-
             for action in actions:
-                logger.info("AUTO: %s %s at $%.10f (Size: $%.2f)",
-                            action.get("action"), action.get("token_symbol"),
-                            action.get("entry_price", 0), action.get("position_size", 0))
-
-                # Send Telegram notification
+                logger.info(
+                    "AUTO: %s %s @ $%.10f (size $%.2f)",
+                    action.get("action"), action.get("token_symbol"),
+                    action.get("entry_price", 0), action.get("position_size", 0),
+                )
                 if notify_fn:
                     try:
                         await notify_fn(action)
                     except Exception as e:
                         logger.error("Notification error: %s", e)
-
-            stats = auto_trader.get_stats()
-            if actions:
-                logger.info("Scan complete: %d trades | Tracking %d elite traders | %d tokens traded total",
-                            len(actions), stats.get("elite_traders", 0), stats.get("tokens_traded", 0))
-
-            await asyncio.sleep(180)  # 3 minutes between scans
-
+            await asyncio.sleep(interval)
         except asyncio.CancelledError:
             break
         except Exception as e:
@@ -84,70 +154,275 @@ async def auto_trade_loop(auto_trader: AutoTrader, notify_fn):
             await asyncio.sleep(60)
 
 
-from aiohttp import web
+async def position_check_loop(engine: TradeEngine, bot: TelegramControlBot):
+    """
+    SL/TP/trailing monitor. Runs even while trading is halted — a halt must stop new
+    entries, never stop protecting money already at risk.
+    """
+    interval = settings.POSITION_CHECK_INTERVAL_SECONDS
+    logger.info("Position monitor started (every %.0fs)", interval)
+    consecutive_errors = 0
 
-async def start_health_server(port: int, db: Database, market_data: MarketData, auto_trader: AutoTrader = None):
-    """Lightweight HTTP server for cloud health checks (Render, Koyeb, etc.)."""
+    while True:
+        try:
+            await asyncio.sleep(interval)
+            closed = await engine.check_and_close_positions()
+            consecutive_errors = 0
+
+            for trade in closed:
+                if not isinstance(trade, dict):
+                    continue
+                total = trade.get("total_pnl_usd", trade.get("pnl_usd", 0))
+                logger.info(
+                    "CLOSED: %s | PnL $%+.4f (%+.2f%%) | %s",
+                    trade.get("token_symbol", "?"), total,
+                    trade.get("pnl_pct", 0), trade.get("status", ""),
+                )
+                try:
+                    await bot.send_trade_close_notification(trade)
+                except Exception as e:
+                    logger.error("Close notification failed: %s", e)
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            consecutive_errors += 1
+            logger.error("Position check error (%d in a row): %s", consecutive_errors, e,
+                         exc_info=consecutive_errors <= 2)
+            # Back off a little, but never for long: this loop is the only thing
+            # enforcing stop losses. The old code slept 30s on any error.
+            await asyncio.sleep(min(15, 2 * consecutive_errors))
+
+
+async def reconcile_loop(engine: TradeEngine, bot: TelegramControlBot):
+    """Periodically force the book to agree with the chain."""
+    if settings.TRADING_MODE != "LIVE":
+        logger.info("Reconcile loop idle (PAPER mode)")
+        return
+
+    interval = settings.RECONCILE_INTERVAL_SECONDS
+    logger.info("Reconcile loop started (every %.0fs)", interval)
+    await asyncio.sleep(60)
+
+    while True:
+        try:
+            rep = await engine.reconcile(fix_balance=True)
+            if rep["phantom_closed"] or rep["orphans"] or rep.get("balance_adjusted"):
+                logger.warning(
+                    "RECONCILE: %d phantom closed, %d orphans, balance %s",
+                    rep["phantom_closed"], rep["orphans"],
+                    rep.get("balance_adjusted") or "unchanged",
+                )
+                detail = "\n".join(f"• {n}" for n in rep["notes"][:8]) or "see logs"
+                try:
+                    await bot.notify_admin(
+                        "🔄 <b>Reconciliation adjusted the book</b>\n\n" + detail
+                    )
+                except Exception:
+                    pass
+            await asyncio.sleep(interval)
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            logger.error("Reconcile loop error: %s", e)
+            await asyncio.sleep(300)
+
+
+async def gas_keeper_loop(solana: SolanaLiveTrader, bot: TelegramControlBot, db: Database):
+    """
+    Keep enough native SOL to actually transact.
+
+    This is the loop that fixes "the bot cannot buy anything": with 0.00197 SOL the
+    wallet could not pay the ~0.00149 SOL rent for a new token account, so every buy
+    into a fresh mint failed on chain while being reported as a success.
+    """
+    if settings.TRADING_MODE != "LIVE" or not settings.SOLANA_PRIVATE_KEY:
+        return
+
+    logger.info("Gas keeper started (floor %.4f SOL, target %.4f SOL)",
+                settings.GAS_FLOOR_SOL, settings.GAS_TARGET_SOL)
+    await asyncio.sleep(30)
+    warned = False
+
+    while True:
+        try:
+            sol = await solana.get_sol_balance(settings.SOLANA_WALLET_ADDRESS)
+            if sol is None:
+                await asyncio.sleep(300)
+                continue
+
+            # Recycle locked rent as soon as it is worth a transaction. Each empty token
+            # account holds ~0.00149 SOL of refundable deposit; closing a batch of 8 costs
+            # one ~0.00003 SOL fee and returns ~0.0119 SOL. Doing this only when gas runs
+            # dry would leave that capital idle in the meantime.
+            if settings.AUTO_RECLAIM_RENT:
+                try:
+                    empties = await solana.list_empty_token_accounts(settings.SOLANA_WALLET_ADDRESS)
+                    if len(empties) >= settings.RECLAIM_WHEN_EMPTY_ACCOUNTS:
+                        res = await solana.close_empty_token_accounts(settings.SOLANA_PRIVATE_KEY)
+                        if res.get("closed"):
+                            logger.info("Rent recycled: closed %d empty accounts, recovered %.6f SOL",
+                                        res["closed"], res["reclaimed_sol"])
+                            sol = res.get("sol_balance") or sol
+                except Exception as e:
+                    logger.debug("Proactive rent reclaim skipped: %s", e)
+
+            if sol < settings.GAS_FLOOR_SOL:
+                logger.warning("Gas low: %.6f SOL < floor %.4f", sol, settings.GAS_FLOOR_SOL)
+
+                # Starved: take whatever rent is left even if it is only a couple of
+                # accounts, before resorting to selling USDC.
+                if settings.AUTO_RECLAIM_RENT:
+                    empties = await solana.list_empty_token_accounts(settings.SOLANA_WALLET_ADDRESS)
+                    if empties:
+                        res = await solana.close_empty_token_accounts(settings.SOLANA_PRIVATE_KEY)
+                        if res.get("closed"):
+                            logger.info("Gas keeper reclaimed %.6f SOL from %d dead accounts",
+                                        res["reclaimed_sol"], res["closed"])
+                            sol = res.get("sol_balance") or sol
+
+                # Still short? Convert a little USDC.
+                if sol < settings.GAS_FLOOR_SOL:
+                    res = await solana.ensure_gas(
+                        settings.SOLANA_PRIVATE_KEY,
+                        target_sol=settings.GAS_TARGET_SOL,
+                        floor_sol=settings.GAS_FLOOR_SOL,
+                        max_usdc=settings.GAS_TOPUP_MAX_USDC,
+                    )
+                    if res.get("success") and not res.get("skipped"):
+                        warned = False
+                        await bot.notify_admin(
+                            f"⛽ Topped up gas automatically.\nSOL balance now "
+                            f"<b>{res.get('sol_balance') or 0:.6f}</b>"
+                        )
+                    elif not res.get("skipped") and not warned:
+                        warned = True
+                        await bot.notify_admin(
+                            "⚠️ <b>Cannot buy new tokens — out of gas</b>\n\n"
+                            f"{res.get('error')}\n\n"
+                            f"Send a little SOL to <code>{settings.SOLANA_WALLET_ADDRESS}</code>"
+                        )
+            else:
+                warned = False
+
+            await asyncio.sleep(300)
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            logger.error("Gas keeper error: %s", e)
+            await asyncio.sleep(300)
+
+
+async def price_update_loop(trader_scorer: TraderScorer, market_data: MarketData):
+    logger.info("Signal price tracker started (every 5 min)")
+    while True:
+        try:
+            await asyncio.sleep(300)
+            updated = await trader_scorer.update_all_signal_prices(market_data)
+            if updated:
+                logger.info("Updated prices for %d tracked signals", updated)
+            await trader_scorer.update_all_trader_scores()
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            logger.error("Price update error: %s", e)
+            await asyncio.sleep(120)
+
+
+async def daily_recap_loop(bot: TelegramControlBot):
+    logger.info("Daily recap scheduler started (00:00 UTC)")
+    while True:
+        try:
+            now = datetime.now(timezone.utc)
+            tomorrow = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+            wait = (tomorrow - now).total_seconds()
+            logger.info("Next recap in %.1f hours", wait / 3600)
+            await asyncio.sleep(wait)
+            await bot.send_daily_recap(hours=24.0)
+            await asyncio.sleep(90)
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            logger.error("Daily recap error: %s", e)
+            await asyncio.sleep(300)
+
+
+# ──────────────────────────────────────────────
+#  Health server
+# ──────────────────────────────────────────────
+
+async def start_health_server(port: int, db: Database, market_data: MarketData,
+                               auto_trader: AutoTrader, risk_manager: RiskManager):
     async def handle_ping(request):
+        """
+        Health endpoint.
+
+        The old version returned {"status": "online"} even from inside its own exception
+        handler, so Render's health check passed while the bot was broken. It now reports
+        degraded/unhealthy honestly, and never exposes wallet material.
+        """
         try:
             portfolio = await db.get_portfolio()
             open_trades = await db.get_open_trades()
+            perf = await db.get_realized_performance()
+            halted = await db.is_halted()
 
-            positions_data = []
+            positions = []
             for t in open_trades:
-                entry = t.get("entry_price", 0)
-                cur_price = entry
-                pnl_pct = 0.0
-                pnl_usd = 0.0
+                entry = float(t.get("entry_price") or 0)
+                cur, pnl_pct, pnl_usd = entry, 0.0, 0.0
                 try:
-                    pinfo = await market_data.get_token_price(t["token_address"], t["chain"])
-                    if pinfo and pinfo.get("price_usd", 0) > 0:
-                        cur_price = pinfo["price_usd"]
-                        pnl_pct = ((cur_price - entry) / entry * 100) if entry > 0 else 0.0
-                        pnl_usd = t.get("position_size_usd", 0) * (pnl_pct / 100)
+                    p = await market_data.get_token_price(t["token_address"], t["chain"])
+                    if p and p.get("price_usd", 0) > 0 and entry > 0:
+                        cur = p["price_usd"]
+                        pnl_pct = (cur - entry) / entry * 100
+                        pnl_usd = float(t.get("position_size_usd") or 0) * pnl_pct / 100
                 except Exception:
                     pass
-
-                positions_data.append({
+                positions.append({
                     "symbol": t.get("token_symbol"),
                     "chain": t.get("chain"),
+                    "is_live": bool(t.get("is_live")),
                     "entry_price": entry,
-                    "current_price": cur_price,
+                    "current_price": cur,
                     "pnl_pct": round(pnl_pct, 2),
                     "pnl_usd": round(pnl_usd, 2),
-                    "is_winning": pnl_pct > 0,
                     "size_usd": t.get("position_size_usd"),
                     "stop_loss": t.get("stop_loss_price"),
-                    "tp1_target": entry * (1 + settings.TIERED_TP1_PCT / 100),
-                    "tp2_target": entry * (1 + settings.TIERED_TP2_PCT / 100),
-                    "tp3_target": max(t.get("take_profit_price", 0), entry * (1 + settings.TIERED_TP3_PCT / 100)),
-                    "stage": t.get("is_scaled_out", 0) or 0,
-                    "trader": t.get("display_name") or t.get("username") or "Elite Trader"
+                    "stage": t.get("is_scaled_out") or 0,
+                    "needs_reconcile": bool(t.get("needs_reconcile")),
                 })
 
-            wallets = await db.get_managed_wallets()
-            resp = {
-                "status": "online",
+            status = "online"
+            if halted:
+                status = "halted"
+            elif perf["needs_reconcile"]:
+                status = "degraded"
+
+            return web.json_response({
+                "status": status,
                 "app": "FOMO Copy Trading Bot",
-                "version": "2.5-multi-account",
+                "version": "3.0",
                 "mode": settings.TRADING_MODE,
-                "accounts": [w["owner_name"] for w in wallets],
-                "balance": round(portfolio["current_balance"], 2) if portfolio else 100.0,
-                "realized_pnl": round(portfolio["total_pnl_usd"], 2) if portfolio else 0.0,
-                "trades": portfolio["total_trades"] if portfolio else 0,
-                "wins": portfolio["winning_trades"] if portfolio else 0,
+                "halted": halted,
+                "halt_reason": await db.get_state("halt_reason", ""),
+                "balance": round(float(portfolio["current_balance"]), 2) if portfolio else None,
+                "initial_balance": round(float(portfolio["initial_balance"]), 2) if portfolio else None,
+                "recorded_pnl": round(float(portfolio["total_pnl_usd"]), 2) if portfolio else None,
+                "chain_measured_pnl": round(perf["live_realized_usd"], 4),
+                "closed_trades": perf["closed"],
+                "live_trades": perf["live_trades"],
+                "win_rate": round(perf["win_rate"], 1),
                 "open_trades_count": len(open_trades),
-                "open_positions": positions_data
-            }
-            if auto_trader:
-                resp["auto_trader"] = {
-                    "scans_completed": auto_trader._scan_count,
-                    "elite_traders_tracked": len(auto_trader._elite_traders),
-                    "tokens_evaluated": len(auto_trader._traded_tokens)
-                }
-            return web.json_response(resp)
+                "needs_reconcile": perf["needs_reconcile"],
+                "open_positions": positions,
+                "auto_trader": auto_trader.get_stats() if auto_trader else None,
+            })
         except Exception as e:
-            return web.json_response({"status": "online", "error": str(e)})
+            logger.error("Health endpoint error: %s", e)
+            # Report the failure instead of claiming to be online.
+            return web.json_response(
+                {"status": "unhealthy", "error": str(e)}, status=503
+            )
 
     server = web.Application()
     server.router.add_get("/", handle_ping)
@@ -156,191 +431,166 @@ async def start_health_server(port: int, db: Database, market_data: MarketData, 
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", port)
     await site.start()
-    logger.info("Health check server online at http://0.0.0.0:%d", port)
+    logger.info("Health server listening on 0.0.0.0:%d", port)
+    return runner
 
 
-async def price_update_loop(trader_scorer: TraderScorer, market_data: MarketData):
-    """Background: Every 5 minutes, update signal prices and recalculate trader scores."""
-    logger.info("Price update loop started (every 5 minutes)")
-    while True:
-        try:
-            await asyncio.sleep(300)
-            updated = await trader_scorer.update_all_signal_prices(market_data)
-            if updated > 0:
-                logger.info("Updated prices for %d signals", updated)
-            await trader_scorer.update_all_trader_scores()
-        except asyncio.CancelledError:
-            break
-        except Exception as e:
-            logger.error("Price update error: %s", e)
-            await asyncio.sleep(60)
-
-
-async def position_check_loop(paper_trader: PaperTrader, bot: TelegramControlBot):
-    """Background: Ultra-fast pulse checker every 5 seconds for SL/TP/trailing stops."""
-    logger.info("Ultra-fast position checker started (every 5 seconds)")
-    while True:
-        try:
-            await asyncio.sleep(5)
-            closed = await paper_trader.check_and_close_positions()
-            for trade in closed:
-                if not trade or not isinstance(trade, dict):
-                    continue
-                pnl_sign = "+" if trade.get("pnl_usd", 0) >= 0 else ""
-                logger.info(
-                    "CLOSED: %s | PnL: %s$%.2f (%s%.1f%%) | %s",
-                    trade.get("token_symbol", "?"), pnl_sign, trade.get("pnl_usd", 0),
-                    pnl_sign, trade.get("pnl_pct", 0), trade.get("status", "")
-                )
-                await bot.send_trade_close_notification(trade)
-        except asyncio.CancelledError:
-            break
-        except Exception as e:
-            logger.error("Position check error: %s", e)
-            await asyncio.sleep(30)
-
-
-async def daily_recap_loop(bot: TelegramControlBot):
-    """Background: Automatically post daily performance recap at 00:00 UTC every day."""
-    logger.info("Daily recap scheduler started (posts every day at 00:00 UTC)")
-    while True:
-        try:
-            now = datetime.now(timezone.utc)
-            tomorrow = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
-            wait_seconds = (tomorrow - now).total_seconds()
-
-            logger.info("Next daily performance recap scheduled in %.1f hours (%d seconds)",
-                        wait_seconds / 3600, int(wait_seconds))
-
-            await asyncio.sleep(wait_seconds)
-
-            logger.info("Broadcasting automated Daily Performance Recap...")
-            await bot.send_daily_recap(hours=24.0)
-
-            # Prevent double trigger in the same minute
-            await asyncio.sleep(60)
-
-        except asyncio.CancelledError:
-            break
-        except Exception as e:
-            logger.error("Daily recap loop error: %s", e)
-            await asyncio.sleep(300)
-
+# ──────────────────────────────────────────────
+#  Startup
+# ──────────────────────────────────────────────
 
 async def main():
-    print(BANNER)
-    logger.info("Starting FOMO Copy Trading Bot...")
+    live = settings.TRADING_MODE == "LIVE"
+    print(banner(live))
 
-    if not settings.TELEGRAM_BOT_TOKEN:
-        logger.error("TELEGRAM_BOT_TOKEN not set! Set it in .env")
+    problems = settings.validate()
+    fatal = [p for p in problems if not p.startswith("(warning)")]
+    for p in problems:
+        (logger.error if not p.startswith("(warning)") else logger.warning)("CONFIG: %s", p)
+    if fatal:
+        logger.error("Refusing to start with %d fatal configuration problem(s).", len(fatal))
         return
 
-    # Initialize database
-    logger.info("Initializing database...")
+    logger.info("Initializing database at %s ...", settings.DATABASE_PATH)
     db = Database()
     await db.init_db()
-    await db.init_portfolio(settings.PAPER_TRADING_BALANCE)
-    logger.info("Database ready")
+    await db.purge_stored_private_keys()
 
-    # Initialize all components
     market_data = MarketData()
     token_checker = TokenChecker(market_data)
     signal_parser = SignalParser()
     trader_scorer = TraderScorer(db)
     risk_manager = RiskManager(db)
     solana_trader = SolanaLiveTrader()
-    paper_trader = PaperTrader(db, market_data, solana_trader=solana_trader)
+    engine = TradeEngine(db, market_data, solana_trader=solana_trader)
+
+    # ---- Seed the book ----
+    # On Render's ephemeral disk the DB is recreated on every deploy. Seeding $100 from
+    # settings while the wallet holds something else makes every position size wrong,
+    # because sizing is a percentage of this number.
+    seed = settings.PAPER_TRADING_BALANCE
+    on_chain_usdc = None
+    on_chain_sol = None
+    if live and settings.SOLANA_WALLET_ADDRESS:
+        try:
+            on_chain_sol = await solana_trader.get_sol_balance(settings.SOLANA_WALLET_ADDRESS)
+            on_chain_usdc = await solana_trader.get_usdc_balance(settings.SOLANA_WALLET_ADDRESS)
+            if settings.SEED_BALANCE_FROM_CHAIN and on_chain_usdc and on_chain_usdc > 0:
+                seed = round(on_chain_usdc, 2)
+                logger.info("Seeding book from on-chain USDC: $%.2f", seed)
+        except Exception as e:
+            logger.warning("Could not read on-chain balances: %s", e)
+
+    existed = await db.get_portfolio()
+    await db.init_portfolio(seed)
+
+    # An existing book that has drifted from the wallet gets corrected before we trade.
+    if live and existed and settings.SEED_BALANCE_FROM_CHAIN and on_chain_usdc is not None:
+        book = float(existed["current_balance"])
+        open_alloc = sum(float(t["position_size_usd"] or 0) for t in await db.get_open_trades())
+        expected = on_chain_usdc
+        if abs(book - expected) > max(1.0, expected * 0.05) and open_alloc == 0:
+            logger.warning(
+                "Book balance $%.2f disagrees with on-chain USDC $%.2f and no positions are "
+                "open — correcting.", book, expected,
+            )
+            await db.set_portfolio_balance(expected, "startup: no open positions, chain is authority")
+
+    if live and settings.SOLANA_WALLET_ADDRESS:
+        try:
+            wallets = await db.get_managed_wallets()
+            if not any(w["address"] == settings.SOLANA_WALLET_ADDRESS for w in wallets):
+                wid = await db.add_managed_wallet(
+                    owner_name=os.getenv("WALLET_OWNER_NAME", "Owner"),
+                    chain="solana",
+                    address=settings.SOLANA_WALLET_ADDRESS,
+                    allocated_capital=seed,
+                )
+                await db.set_wallet_mode(wid, "LIVE")
+        except Exception as e:
+            logger.warning("Wallet registration skipped: %s", e)
 
     copy_engine = CopyEngine(
         db=db, market_data=market_data, token_checker=token_checker,
         signal_parser=signal_parser, trader_scorer=trader_scorer,
-        risk_manager=risk_manager, paper_trader=paper_trader
+        risk_manager=risk_manager, paper_trader=engine,
     )
 
-    # Auto Trader — the core autonomous engine
     auto_trader = AutoTrader(
         db=db, market_data=market_data, token_checker=token_checker,
-        risk_manager=risk_manager, paper_trader=paper_trader
+        risk_manager=risk_manager, paper_trader=engine,
     )
+    auto_trader.solana_trader = solana_trader
 
-    # Telegram Bot for dashboard + notifications
-    bot = TelegramControlBot(db, paper_trader, trader_scorer)
+    bot = TelegramControlBot(db, engine, trader_scorer)
     bot.market_data = market_data
     bot.token_checker = token_checker
     bot.signal_parser = signal_parser
     bot.risk_manager = risk_manager
     bot.copy_engine = copy_engine
-    bot.auto_trader = auto_trader  # Give bot access to auto-trader stats
+    bot.auto_trader = auto_trader
     bot.solana_trader = solana_trader
     event_callback = bot.set_event_callback()
 
-    # Signal Listener (for channels where bot is admin)
     listener = SignalListener(copy_engine, on_event_callback=event_callback)
 
-    # Live Trading & Wallet Balance Check
-    live_active = settings.TRADING_MODE == "LIVE"
-    live_sol_balance = 0.0
-    live_usdc_balance = 0.0
-    if settings.SOLANA_WALLET_ADDRESS:
-        try:
-            live_sol_balance = await solana_trader.get_sol_balance(settings.SOLANA_WALLET_ADDRESS)
-            live_usdc_balance = await solana_trader.get_usdc_balance(settings.SOLANA_WALLET_ADDRESS)
-            total_usd_val = round(live_usdc_balance + (live_sol_balance * 117.0), 2)
-
-            # Register in managed_wallets if not already present
-            existing_wallets = await db.get_managed_wallets()
-            matched = [w for w in existing_wallets if w["address"] == settings.SOLANA_WALLET_ADDRESS]
-            if not matched:
-                wid = await db.add_managed_wallet(
-                    owner_name="Kevin",
-                    chain="solana",
-                    address=settings.SOLANA_WALLET_ADDRESS,
-                    private_key=settings.SOLANA_PRIVATE_KEY,
-                    allocated_capital=total_usd_val if total_usd_val > 0 else 100.0
-                )
-                if live_active:
-                    await db.set_wallet_mode(wid, "LIVE")
-            else:
-                if matched[0].get("owner_name") in ("Live Account", "Friend Live Account"):
-                    async with db._connect() as conn:
-                        await conn.execute("UPDATE managed_wallets SET owner_name = 'Kevin' WHERE id = ?", (matched[0]["id"],))
-                        await conn.commit()
-                if total_usd_val > matched[0].get("allocated_capital", 0):
-                    await db.update_wallet_capital(matched[0]["id"], total_usd_val)
-                if live_active and matched[0].get("trading_mode") != "LIVE":
-                    await db.set_wallet_mode(matched[0]["id"], "LIVE")
-        except Exception as e:
-            logger.warning("Could not check live wallet balance: %s", e)
-
+    # ---- Startup report ----
     portfolio = await db.get_portfolio()
+    halted = await db.is_halted()
     logger.info("-------------------------------------------")
-    logger.info("  FOMO Copy Trading Bot - READY")
-    logger.info("  Execution Mode: %s", "⚡ LIVE TRADING (Real On-Chain Swaps)" if live_active else "📝 PAPER TRADING")
-    if live_active:
-        logger.info("  Live Wallet: %s", settings.SOLANA_WALLET_ADDRESS)
-        logger.info("  Live On-Chain Balance: %.4f SOL (~$%.2f USD) | USDC: $%.2f",
-                    live_sol_balance, live_sol_balance * 117.0, live_usdc_balance)
-    logger.info("  Portfolio Balance: $%.2f", portfolio["current_balance"] if portfolio else settings.PAPER_TRADING_BALANCE)
-    logger.info("  Max Risk/Trade: %s%%", settings.MAX_RISK_PER_TRADE_PCT)
-    logger.info("  Max Positions: %d", settings.MAX_OPEN_POSITIONS)
-    logger.info("  Trailing Stop: Activates at +%s%%", settings.TRAILING_STOP_ACTIVATION_PCT)
-    logger.info("  Daily Loss Limit: %s%%", settings.MAX_DAILY_LOSS_PCT)
+    logger.info("  FOMO Copy Trading Bot v3.0 — READY")
+    logger.info("  Mode: %s", "LIVE (real on-chain swaps)" if live else "PAPER (simulated)")
+    if live:
+        logger.info("  Wallet: %s", settings.SOLANA_WALLET_ADDRESS)
+        logger.info("  On-chain: %.6f SOL | $%.2f USDC",
+                    on_chain_sol or 0.0, on_chain_usdc or 0.0)
+        gas_ok = (on_chain_sol or 0) >= settings.GAS_FLOOR_SOL
+        logger.info("  Gas: %s (floor %.4f SOL)",
+                    "OK" if gas_ok else "BELOW FLOOR — keeper will top up",
+                    settings.GAS_FLOOR_SOL)
+    logger.info("  Book balance: $%.2f", float(portfolio["current_balance"]) if portfolio else 0.0)
+    logger.info("  Max per position: $%.2f (hard cap) | %.0f%% of book",
+                settings.MAX_POSITION_SIZE_USD, settings.MAX_POSITION_SIZE_PCT)
+    logger.info("  Max positions: %d | Max exposure: %.0f%%",
+                settings.MAX_OPEN_POSITIONS, settings.MAX_TOTAL_EXPOSURE_PCT)
+    logger.info("  Killswitches: daily -%.0f%% | drawdown -%.0f%% | %d consecutive losses",
+                settings.MAX_DAILY_LOSS_PCT, settings.MAX_DRAWDOWN_PCT,
+                settings.MAX_CONSECUTIVE_LOSSES)
+    logger.info("  Exit ladder: TP1 +%.0f%% (%.0f%%) -> TP2 +%.0f%% (%.0f%%) -> TP3 +%.0f%%",
+                settings.TIERED_TP1_PCT, settings.TIERED_TP1_SELL_RATIO * 100,
+                settings.TIERED_TP2_PCT, settings.TIERED_TP2_SELL_RATIO * 100,
+                settings.TIERED_TP3_PCT)
+    logger.info("  Signal freshness: %.0fs max | min whale size $%.0f",
+                settings.MAX_SIGNAL_AGE_SECONDS, settings.MIN_WHALE_COST_BASIS_USD)
+    if halted:
+        logger.warning("  *** TRADING IS HALTED: %s — send /resume to enable ***",
+                       await db.get_state("halt_reason", ""))
     logger.info("-------------------------------------------")
 
-    # Build Telegram bot
+    # ---- Telegram ----
     from telegram.ext import Application, CommandHandler
+
     app = Application.builder().token(settings.TELEGRAM_BOT_TOKEN).build()
 
     commands = [
         ("start", bot._cmd_start),
         ("help", bot._cmd_help),
         ("status", bot._cmd_status),
+        ("risk", bot._cmd_risk),
         ("portfolio", bot._cmd_portfolio),
+        ("truth", bot._cmd_truth),
+        ("ledger", bot._cmd_ledger),
         ("traders", bot._cmd_traders),
         ("trades", bot._cmd_trades),
         ("pnl", bot._cmd_pnl),
         ("positions", bot._cmd_positions),
         ("close", bot._cmd_close),
+        ("halt", bot._cmd_halt),
+        ("stop", bot._cmd_halt),
+        ("resume", bot._cmd_resume),
+        ("reconcile", bot._cmd_reconcile),
+        ("reclaim", bot._cmd_reclaim),
+        ("gas", bot._cmd_gas),
         ("leaderboard", bot._cmd_leaderboard),
         ("test", bot._cmd_test),
         ("check", bot._cmd_check),
@@ -352,52 +602,74 @@ async def main():
         ("recap", bot._cmd_recap),
         ("daily", bot._cmd_recap),
     ]
-    for cmd_name, handler in commands:
-        app.add_handler(CommandHandler(cmd_name, handler))
+    # EVERY command is wrapped — no exceptions, no per-handler opt-in.
+    for name, handler in commands:
+        app.add_handler(CommandHandler(name, admin_only(handler)))
 
-    # Signal listener for manual channel monitoring
-    app.add_handler(listener.get_handler())
+    if settings.MONITORED_CHANNELS:
+        app.add_handler(listener.get_handler())
+        logger.info("Signal listener active for: %s", ", ".join(settings.MONITORED_CHANNELS))
+
     bot.app = app
-
-    # Give auto_trader and paper_trader the notification callback for real-time and scale-out alerts
     auto_trader._notify_fn = event_callback
-    paper_trader.on_event_callback = event_callback
+    engine.on_event_callback = event_callback
 
-    # Start background tasks
     tasks = [
-        asyncio.create_task(auto_trade_loop(auto_trader, event_callback), name="auto_trader"),
+        asyncio.create_task(auto_trade_loop(auto_trader, event_callback, db), name="auto_trader"),
         asyncio.create_task(auto_trader.start_realtime_feed(), name="fomo_ws_feed"),
         asyncio.create_task(price_update_loop(trader_scorer, market_data), name="price_updater"),
-        asyncio.create_task(position_check_loop(paper_trader, bot), name="position_checker"),
+        asyncio.create_task(position_check_loop(engine, bot), name="position_checker"),
+        asyncio.create_task(reconcile_loop(engine, bot), name="reconciler"),
+        asyncio.create_task(gas_keeper_loop(solana_trader, bot, db), name="gas_keeper"),
         asyncio.create_task(daily_recap_loop(bot), name="daily_recap"),
     ]
 
+    # Surface a crashed background task instead of letting it die silently.
+    def _task_done(t: asyncio.Task):
+        if t.cancelled():
+            return
+        exc = t.exception()
+        if exc:
+            logger.error("Background task '%s' died: %s", t.get_name(), exc, exc_info=exc)
+
+    for t in tasks:
+        t.add_done_callback(_task_done)
+
+    runner = None
     port = int(os.getenv("PORT", "0"))
     if port > 0:
-        tasks.append(asyncio.create_task(start_health_server(port, db, market_data, auto_trader), name="health_server"))
+        try:
+            runner = await start_health_server(port, db, market_data, auto_trader, risk_manager)
+        except Exception as e:
+            logger.error("Health server failed to bind port %d: %s", port, e)
 
-    logger.info("Starting Telegram bot + Auto Trader...")
-    logger.info("The bot will now AUTOMATICALLY find and copy elite traders!")
-    logger.info("Send /start to your bot on Telegram to see the dashboard.")
+    logger.info("Starting Telegram bot + auto trader...")
 
     try:
         await app.initialize()
         await app.start()
         await app.updater.start_polling(drop_pending_updates=True)
-        logger.info("Bot is LIVE! Auto-trading started.")
+        logger.info("Bot is LIVE. Send /start on Telegram.")
+
+        # One reconciliation pass before trusting any stored state.
+        if live:
+            try:
+                rep = await engine.reconcile(fix_balance=True)
+                if rep["phantom_closed"] or rep["orphans"] or rep.get("balance_adjusted"):
+                    logger.warning("Startup reconcile: %s", rep["notes"])
+            except Exception as e:
+                logger.error("Startup reconcile failed: %s", e)
+
         await asyncio.Event().wait()
 
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, asyncio.CancelledError):
         logger.info("Shutting down...")
     except Exception as e:
         logger.error("Fatal error: %s", e, exc_info=True)
     finally:
         for task in tasks:
             task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
+        await asyncio.gather(*tasks, return_exceptions=True)
 
         try:
             await app.updater.stop()
@@ -405,6 +677,12 @@ async def main():
             await app.shutdown()
         except Exception:
             pass
+
+        if runner:
+            try:
+                await runner.cleanup()
+            except Exception:
+                pass
 
         await auto_trader.close()
         await market_data.close()

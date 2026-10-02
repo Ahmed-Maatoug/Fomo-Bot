@@ -1,116 +1,344 @@
-import aiohttp
+"""
+FOMO Copy Trading Bot — Market Data (price + liquidity truth)
+
+Price is the single most safety-critical input in this bot: it sets the entry, the
+stop loss, the take-profit ladder and every PnL figure. Two independent real bugs
+were found here, both of which caused guaranteed-loss round trips:
+
+  1. DECIMALS. The old Jupiter fallback requested a quote for `amount=1000000` raw
+     units and divided the output by 1e6, which is only correct for a 6-decimal
+     token. STONK has 9 decimals, so its price came back 1000x too low. The 3-tier
+     take-profit then saw +99,900% and dumped the position instantly.
+
+  2. BAD PAIR SELECTION. The old code took `max(pairs, key=liquidity)` and trusted
+     that pair's priceUsd. For BONK the highest-liquidity pool is quoted in an
+     exotic token and DexScreener reports $0.06476 against a true price of
+     $0.0000039 — a 16,000x error that would stop out instantly.
+
+  3. FABRICATED LIQUIDITY. The old fallback hardcoded liquidity_usd = 1_500_000 and
+     price_change_5m = 0.0, so unindexed tokens sailed past the liquidity floor and
+     the spike filter with invented numbers.
+
+This module now:
+  * uses Jupiter Price v3 (returns usdPrice + liquidity + decimals directly — no
+    decimals arithmetic to get wrong) AND DexScreener,
+  * requires the two to AGREE within a tolerance before a position may be opened
+    (`require_consensus=True`), so a single bad source can no longer set an entry,
+  * only accepts DexScreener pairs where the queried mint is the BASE token, prefers
+    SOL/USDC/USDT-quoted pools, and takes a median rather than the max-liquidity pair,
+  * never invents liquidity — if liquidity is unknown it is reported as None and the
+    safety gate fails CLOSED,
+  * caches briefly so the 5-second position loop does not hammer the APIs.
+"""
+
 import asyncio
 import logging
+import os
+import time
+
+import aiohttp
 
 logger = logging.getLogger(__name__)
+
+JUP_PRICE_URL = "https://lite-api.jup.ag/price/v3"
+DEXSCREENER_TOKENS = "https://api.dexscreener.com/latest/dex/tokens/"
+DEXSCREENER_SEARCH = "https://api.dexscreener.com/latest/dex/search"
+
+SOL_MINT = "So11111111111111111111111111111111111111112"
+USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+USDT_MINT = "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB"
+
+# Quote tokens whose USD value DexScreener derives reliably.
+TRUSTED_QUOTES = {"SOL", "WSOL", "USDC", "USDT", "WETH", "ETH", "WBNB", "BNB"}
+
+# Two sources must agree within this fraction before we will open a position.
+CONSENSUS_TOLERANCE_PCT = float(os.getenv("PRICE_CONSENSUS_TOLERANCE_PCT", "12.0"))
+
+PRICE_CACHE_TTL = 3.0       # seconds — the SL/TP loop runs every 5s
+PRICE_CACHE_MAX = 2000
+
 
 class MarketData:
     def __init__(self):
         self.session = None
+        self._cache = {}        # mint -> (expires_at, payload)
+        self._jup_unavailable_until = 0.0
 
     async def _get_session(self):
         if self.session is None or self.session.closed:
             connector = aiohttp.TCPConnector(resolver=aiohttp.ThreadedResolver(), ssl=True)
             headers = {
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                    "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+                ),
                 "Accept": "application/json",
-                "Accept-Encoding": "gzip, deflate"
+                "Accept-Encoding": "gzip, deflate",
             }
             self.session = aiohttp.ClientSession(connector=connector, headers=headers)
         return self.session
 
-    async def get_token_price(self, token_address: str, chain: str = "solana") -> dict | None:
+    # ──────────────────────────────────────────────
+    #  Source 1: Jupiter Price v3 (Solana only)
+    # ──────────────────────────────────────────────
+
+    async def _jupiter_price(self, mint: str) -> dict | None:
+        """
+        usdPrice straight from Jupiter — no decimals arithmetic, so the 1000x class of
+        bug is structurally impossible here. Also returns real pool liquidity.
+        """
+        if time.monotonic() < self._jup_unavailable_until:
+            return None
         try:
             session = await self._get_session()
-            await asyncio.sleep(0.1)
-
-            pairs = []
-            url = f"https://api.dexscreener.com/latest/dex/tokens/{token_address}"
-            try:
-                async with session.get(url, timeout=aiohttp.ClientTimeout(total=8)) as response:
-                    if response.status == 200:
-                        data = await response.json()
-                        pairs = data.get("pairs", []) or []
-            except Exception as e:
-                logger.warning("DexScreener token query error: %s", e)
-
-            # Fallback 1: DexScreener search if token lookup returned nothing
-            if not pairs:
-                try:
-                    s_url = f"https://api.dexscreener.com/latest/dex/search?q={token_address}"
-                    async with session.get(s_url, timeout=aiohttp.ClientTimeout(total=6)) as s_resp:
-                        if s_resp.status == 200:
-                            s_data = await s_resp.json()
-                            pairs = s_data.get("pairs", []) or []
-                except Exception:
-                    pass
-
-            # Filter by chain and sort by liquidity
-            chain_pairs = [p for p in pairs if p.get("chainId") == chain] if pairs else []
-
-            if chain_pairs:
-                best_pair = max(chain_pairs, key=lambda x: x.get("liquidity", {}).get("usd", 0))
-                price_change = best_pair.get("priceChange", {})
-                return {
-                    "price_usd": float(best_pair.get("priceUsd", 0) or 0),
-                    "price_change_5m": float(price_change.get("m5", 0) or 0),
-                    "price_change_1h": float(price_change.get("h1", 0) or 0),
-                    "price_change_24h": float(price_change.get("h24", 0) or 0),
-                    "volume_24h": float(best_pair.get("volume", {}).get("h24", 0) or 0),
-                    "liquidity_usd": float(best_pair.get("liquidity", {}).get("usd", 0) or 0),
-                    "pair_address": best_pair.get("pairAddress"),
-                    "dex": best_pair.get("dexId"),
-                    "symbol": best_pair.get("baseToken", {}).get("symbol", "TOKEN"),
-                    "name": best_pair.get("baseToken", {}).get("name", "Token")
-                }
-
-            # Fallback 2: Direct Jupiter on-chain quote (100% uptime for Solana)
-            if chain == "solana":
-                try:
-                    usdc_mint = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
-                    jup_url = f"https://api.jup.ag/swap/v1/quote?inputMint={token_address}&outputMint={usdc_mint}&amount=1000000"
-                    async with session.get(jup_url, timeout=aiohttp.ClientTimeout(total=6)) as j_resp:
-                        if j_resp.status == 200:
-                            j_data = await j_resp.json()
-                            out_amt = float(j_data.get("outAmount", 0) or 0)
-                            if out_amt > 0:
-                                price_usd = out_amt / 1e6
-                                return {
-                                    "price_usd": price_usd,
-                                    "price_change_5m": 0.0,
-                                    "price_change_1h": 0.0,
-                                    "price_change_24h": 0.0,
-                                    "volume_24h": 1000000.0,
-                                    "liquidity_usd": 1500000.0,
-                                    "pair_address": token_address,
-                                    "dex": "jupiter",
-                                    "symbol": "JUP" if token_address.startswith("JUP") else "SOL-TOKEN",
-                                    "name": "Solana Token"
-                                }
-                except Exception as je:
-                    logger.warning("Jupiter price fallback error: %s", je)
-
-            return None
+            async with session.get(
+                f"{JUP_PRICE_URL}?ids={mint}", timeout=aiohttp.ClientTimeout(total=8)
+            ) as r:
+                if r.status != 200:
+                    if r.status in (429, 503):
+                        self._jup_unavailable_until = time.monotonic() + 30
+                    return None
+                data = await r.json()
+            info = (data or {}).get(mint)
+            if not isinstance(info, dict):
+                return None
+            price = float(info.get("usdPrice") or 0)
+            if price <= 0:
+                return None
+            liq = info.get("liquidity")
+            return {
+                "price_usd": price,
+                "liquidity_usd": float(liq) if liq is not None else None,
+                "decimals": info.get("decimals"),
+                "price_change_24h": float(info.get("priceChange24h") or 0),
+                "source": "jupiter",
+            }
         except Exception as e:
-            logger.error(f"Error fetching token price: {e}")
+            logger.debug("Jupiter price error for %s: %s", mint[:10], e)
             return None
+
+    # ──────────────────────────────────────────────
+    #  Source 2: DexScreener (all chains)
+    # ──────────────────────────────────────────────
+
+    async def _dexscreener_pairs(self, mint: str, chain: str) -> list[dict]:
+        session = await self._get_session()
+        pairs = []
+        try:
+            async with session.get(
+                f"{DEXSCREENER_TOKENS}{mint}", timeout=aiohttp.ClientTimeout(total=8)
+            ) as r:
+                if r.status == 200:
+                    pairs = ((await r.json()) or {}).get("pairs") or []
+        except Exception as e:
+            logger.debug("DexScreener token query error for %s: %s", mint[:10], e)
+
+        if not pairs:
+            try:
+                async with session.get(
+                    DEXSCREENER_SEARCH, params={"q": mint}, timeout=aiohttp.ClientTimeout(total=6)
+                ) as r:
+                    if r.status == 200:
+                        pairs = ((await r.json()) or {}).get("pairs") or []
+            except Exception:
+                pass
+
+        return [p for p in pairs if p.get("chainId") == chain]
+
+    async def _dexscreener_price(self, mint: str, chain: str) -> dict | None:
+        """
+        Robust DexScreener read.
+
+        Only pairs where the queried mint is the BASE token are usable — otherwise
+        priceUsd describes a different token entirely. Among those we prefer pools
+        quoted in SOL/USDC/USDT and take a MEDIAN, which rejects the single broken
+        high-liquidity pool that made BONK look 16,000x too expensive.
+        """
+        pairs = await self._dexscreener_pairs(mint, chain)
+        if not pairs:
+            return None
+
+        target = mint.lower()
+        base_pairs = []
+        for p in pairs:
+            try:
+                if (p.get("baseToken") or {}).get("address", "").lower() != target:
+                    continue
+                px = float(p.get("priceUsd") or 0)
+                if px <= 0:
+                    continue
+                base_pairs.append(p)
+            except Exception:
+                continue
+
+        if not base_pairs:
+            return None
+
+        trusted = [
+            p for p in base_pairs
+            if ((p.get("quoteToken") or {}).get("symbol") or "").upper() in TRUSTED_QUOTES
+        ]
+        candidates = trusted or base_pairs
+
+        # Liquidity-weighted shortlist, then median price of the top few.
+        candidates.sort(key=lambda p: -((p.get("liquidity") or {}).get("usd") or 0))
+        shortlist = candidates[:5]
+        prices = sorted(float(p["priceUsd"]) for p in shortlist)
+        median = prices[len(prices) // 2]
+
+        # Report the deepest pool that is close to the median — that's our reference pool.
+        ref = next(
+            (p for p in shortlist if abs(float(p["priceUsd"]) - median) <= median * 0.05),
+            shortlist[0],
+        )
+        total_liq = sum((p.get("liquidity") or {}).get("usd") or 0 for p in base_pairs)
+        chg = ref.get("priceChange") or {}
+
+        return {
+            "price_usd": median,
+            "liquidity_usd": float(total_liq) if total_liq else None,
+            "price_change_5m": float(chg.get("m5") or 0),
+            "price_change_1h": float(chg.get("h1") or 0),
+            "price_change_24h": float(chg.get("h24") or 0),
+            "volume_24h": float((ref.get("volume") or {}).get("h24") or 0),
+            "pair_address": ref.get("pairAddress"),
+            "dex": ref.get("dexId"),
+            "symbol": (ref.get("baseToken") or {}).get("symbol") or "TOKEN",
+            "name": (ref.get("baseToken") or {}).get("name") or "Token",
+            "pair_count": len(base_pairs),
+            "source": "dexscreener",
+        }
+
+    # ──────────────────────────────────────────────
+    #  Public API
+    # ──────────────────────────────────────────────
+
+    async def get_token_price(self, token_address: str, chain: str = "solana",
+                              require_consensus: bool = False,
+                              use_cache: bool = True) -> dict | None:
+        """
+        Best-effort price with provenance.
+
+        require_consensus=True (used when OPENING a position) demands two independent
+        sources that agree within CONSENSUS_TOLERANCE_PCT. If they disagree, or only
+        one source is available, this returns None and the trade is skipped. That one
+        rule independently blocks both historical price bugs.
+
+        require_consensus=False (used when MONITORING an open position) accepts a
+        single source, because refusing to price an open position would mean refusing
+        to stop-loss it. The returned dict always carries `confidence` and `sources`.
+        """
+        now = time.monotonic()
+        if use_cache:
+            hit = self._cache.get(token_address)
+            if hit and hit[0] > now:
+                cached = hit[1]
+                if cached is None:
+                    return None
+                if not (require_consensus and cached.get("confidence") != "high"):
+                    return cached
+
+        is_solana = (chain or "").lower() == "solana"
+        if is_solana:
+            jup, dex = await asyncio.gather(
+                self._jupiter_price(token_address),
+                self._dexscreener_price(token_address, chain),
+                return_exceptions=False,
+            )
+        else:
+            jup, dex = None, await self._dexscreener_price(token_address, chain)
+
+        result = self._merge(token_address, jup, dex, require_consensus)
+
+        if use_cache:
+            if len(self._cache) > PRICE_CACHE_MAX:
+                self._cache.clear()
+            self._cache[token_address] = (now + PRICE_CACHE_TTL, result)
+
+        return result
+
+    def _merge(self, mint: str, jup: dict | None, dex: dict | None,
+               require_consensus: bool) -> dict | None:
+        if not jup and not dex:
+            logger.info("PRICE: no source could price %s", mint[:12])
+            return None
+
+        if jup and dex:
+            a, b = jup["price_usd"], dex["price_usd"]
+            spread_pct = abs(a - b) / min(a, b) * 100 if min(a, b) > 0 else 1e9
+            if spread_pct <= CONSENSUS_TOLERANCE_PCT:
+                # Agreed. Use the median of the two and the richest metadata.
+                merged = dict(dex)
+                merged["price_usd"] = (a + b) / 2
+                # Prefer a real liquidity number from whichever source has one.
+                merged["liquidity_usd"] = dex.get("liquidity_usd") or jup.get("liquidity_usd")
+                merged["decimals"] = jup.get("decimals")
+                merged["confidence"] = "high"
+                merged["sources"] = ["jupiter", "dexscreener"]
+                merged["source_spread_pct"] = round(spread_pct, 3)
+                return merged
+
+            logger.warning(
+                "PRICE DISAGREEMENT on %s: jupiter=$%.10f dexscreener=$%.10f (%.1f%% apart, "
+                "tolerance %.1f%%) — refusing to treat either as reliable",
+                mint[:12], a, b, spread_pct, CONSENSUS_TOLERANCE_PCT,
+            )
+            if require_consensus:
+                return None
+            # For monitoring: trust Jupiter (no decimals math, on-chain derived) but
+            # mark it low-confidence so risk logic can refuse to act on it.
+            out = dict(jup)
+            out.setdefault("symbol", dex.get("symbol", "TOKEN"))
+            out["price_change_5m"] = dex.get("price_change_5m", 0.0)
+            out["price_change_1h"] = dex.get("price_change_1h", 0.0)
+            out["confidence"] = "low"
+            out["sources"] = ["jupiter", "dexscreener(disagreed)"]
+            out["source_spread_pct"] = round(spread_pct, 3)
+            return out
+
+        only = jup or dex
+        if require_consensus:
+            logger.info(
+                "PRICE: only %s could price %s — refusing to open a position on a single source",
+                only["source"], mint[:12],
+            )
+            return None
+
+        out = dict(only)
+        out.setdefault("symbol", "TOKEN")
+        out.setdefault("price_change_5m", 0.0)
+        out.setdefault("price_change_1h", 0.0)
+        out.setdefault("liquidity_usd", None)   # never fabricated
+        out["confidence"] = "medium"
+        out["sources"] = [only["source"]]
+        return out
+
+    async def get_sol_price_usd(self) -> float | None:
+        """Live SOL price. Replaces the hardcoded 117.0 that appeared in five places."""
+        p = await self.get_token_price(SOL_MINT, "solana")
+        return p["price_usd"] if p else None
 
     async def get_token_info(self, token_address: str, chain: str = "solana") -> dict | None:
+        """Raw DexScreener payload (diagnostics / Telegram /check)."""
         try:
             session = await self._get_session()
-            await asyncio.sleep(0.1)
-            
-            url = f"https://api.dexscreener.com/latest/dex/tokens/{token_address}"
-            async with session.get(url) as response:
+            async with session.get(
+                f"{DEXSCREENER_TOKENS}{token_address}", timeout=aiohttp.ClientTimeout(total=8)
+            ) as response:
                 if response.status != 200:
-                    logger.error(f"DexScreener API error: {response.status}")
+                    logger.debug("DexScreener API error: %s", response.status)
                     return None
-                    
-                data = await response.json()
-                return data
+                return await response.json()
         except Exception as e:
-            logger.error(f"Error fetching token info: {e}")
+            logger.debug("Error fetching token info: %s", e)
             return None
+
+    def invalidate(self, token_address: str = None):
+        """Drop cached prices (used right after a fill so PnL reads fresh)."""
+        if token_address:
+            self._cache.pop(token_address, None)
+        else:
+            self._cache.clear()
 
     async def close(self) -> None:
         if self.session and not self.session.closed:

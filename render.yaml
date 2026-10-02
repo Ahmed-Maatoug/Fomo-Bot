@@ -1,0 +1,222 @@
+# Render deployment for the FOMO Copy Trading Bot.
+#
+# WHY THIS FILE EXISTS
+# --------------------
+# There was previously no render.yaml, Procfile or Dockerfile, so the deployment lived
+# entirely in the dashboard and nothing about it was reviewable or reproducible. Two
+# consequences of the old setup caused real losses:
+#
+#   1. EPHEMERAL FILESYSTEM. On a Render Web Service without a persistent disk, the
+#      SQLite DB at data/fomo_bot.db is destroyed on every deploy and restart. On reboot
+#      init_portfolio re-seeded a pristine $100 book and every status='OPEN' row vanished
+#      — so tokens already bought on chain became permanently unmanaged, with no stop
+#      loss and nothing tracking them. The on-chain trace shows exactly this: two trade
+#      sequences on 2026-10-01 each starting from a book of exactly $100.00.
+#
+#   2. SPIN-DOWN. A FREE web service sleeps after ~15 minutes without inbound HTTP. A
+#      bot whose stop-loss checker must run every 5 seconds cannot be allowed to sleep.
+#
+# A Background Worker on a paid plan with a mounted disk fixes both. A worker has no
+# public port, which is also why PORT is left unset below (the health server only starts
+# when PORT > 0).
+#
+# FREE-TIER ALTERNATIVE: if you must stay on the free Web Service tier, set
+# SEED_BALANCE_FROM_CHAIN=true (the default) so a wiped DB re-seeds from the real wallet
+# balance rather than $100, keep RECONCILE_INTERVAL_SECONDS low so orphaned positions are
+# re-adopted quickly after each restart, and point an external uptime pinger at /health
+# to prevent sleeping. That is a mitigation, not a fix — positions can still be orphaned
+# between a restart and the next reconcile pass.
+
+services:
+  - type: worker
+    name: fomo-copy-trading-bot
+    runtime: python
+    plan: starter            # a persistent disk requires a paid plan
+    region: oregon
+    branch: main
+    buildCommand: pip install --no-cache-dir -r requirements.txt
+    startCommand: python main.py
+
+    # Exactly ONE instance. Two instances polling the same Telegram token produce the
+    # 409 "terminated by other getUpdates request" errors seen in the logs, and worse,
+    # two independent traders racing the same wallet and the same SQLite file.
+    numInstances: 1
+
+    disk:
+      name: fomo-data
+      mountPath: /opt/render/project/src/data
+      sizeGB: 1
+
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.8
+
+      # DB lives on the mounted disk so it survives deploys and restarts.
+      - key: DATABASE_PATH
+        value: /opt/render/project/src/data/fomo_bot.db
+
+      # ---- Secrets: set these in the Render dashboard, never in this file ----
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_ADMIN_CHAT_ID
+        sync: false
+      - key: VIP_CHANNEL_ID
+        sync: false
+      - key: SOLANA_WALLET_ADDRESS
+        sync: false
+      - key: SOLANA_PRIVATE_KEY
+        sync: false
+      - key: FOMO_API_KEY
+        sync: false
+      # Strongly recommended: a dedicated RPC (Helius/QuickNode/Triton). The public
+      # mainnet-beta endpoint rate-limits aggressively, and a 429 during an exit is a
+      # position you could not close.
+      - key: SOLANA_RPC_URL
+        sync: false
+
+      # ---- Execution mode ----
+      # Start in PAPER. Flip to LIVE in the dashboard only after /truth shows the
+      # strategy is actually profitable on honest fills.
+      - key: TRADING_MODE
+        value: PAPER
+
+      # ---- Capital & sizing ----
+      - key: SEED_BALANCE_FROM_CHAIN
+        value: "true"
+      - key: PAPER_TRADING_BALANCE
+        value: "100"
+      - key: MAX_POSITION_SIZE_USD      # hard dollar ceiling per position
+        value: "15"
+      - key: MIN_POSITION_SIZE_USD
+        value: "2"
+      - key: MAX_POSITION_SIZE_PCT
+        value: "5"
+      - key: MAX_RISK_PER_TRADE_PCT
+        value: "2"
+      - key: MAX_OPEN_POSITIONS
+        value: "5"
+      - key: MAX_TOTAL_EXPOSURE_PCT
+        value: "60"
+
+      # ---- Killswitches ----
+      - key: MAX_DAILY_LOSS_PCT
+        value: "8"
+      - key: MAX_DRAWDOWN_PCT
+        value: "25"
+      - key: MAX_CONSECUTIVE_LOSSES
+        value: "6"
+      - key: AUTO_HALT_ON_DAILY_LOSS
+        value: "true"
+
+      # ---- Exit ladder. TRAIL_ACTIVATION must stay above TIERED_TP1_PCT or the
+      #      trailing stop pre-empts the ladder (which is why no historical trade ever
+      #      scaled out). ----
+      - key: TIERED_TP1_PCT
+        value: "20"
+      - key: TIERED_TP1_SELL_RATIO
+        value: "0.40"
+      - key: TIERED_TP2_PCT
+        value: "45"
+      - key: TIERED_TP2_SELL_RATIO
+        value: "0.30"
+      - key: TIERED_TP3_PCT
+        value: "150"
+      - key: TP2_LOCK_PROFIT_PCT
+        value: "15"
+      - key: TRAIL_ACTIVATION_AFTER_TP1_PCT
+        value: "28"
+      - key: TRAIL_DISTANCE_AFTER_TP1_PCT
+        value: "12"
+      - key: TRAIL_DISTANCE_AFTER_TP2_PCT
+        value: "25"
+      - key: DEFAULT_STOP_LOSS_PCT
+        value: "25"
+      - key: STOP_LOSS_ELITE_PCT
+        value: "20"
+      - key: STOP_LOSS_STRONG_PCT
+        value: "23"
+      - key: STOP_LOSS_GOOD_PCT
+        value: "26"
+      - key: STOP_LOSS_DECENT_PCT
+        value: "30"
+      - key: POSITION_TIMEOUT_HOURS
+        value: "48"
+
+      # ---- Safety gates (all fail CLOSED) ----
+      - key: MIN_LIQUIDITY_USD
+        value: "25000"
+      - key: MAX_5M_SPIKE_PCT
+        value: "45"
+      - key: MAX_POSITION_PCT_OF_LIQUIDITY
+        value: "0.5"
+      - key: REQUIRE_PRICE_CONSENSUS
+        value: "true"
+      - key: PRICE_CONSENSUS_TOLERANCE_PCT
+        value: "12"
+
+      # ---- Signal sourcing ----
+      - key: MAX_SIGNAL_AGE_SECONDS      # how stale a whale entry may be
+        value: "900"
+      - key: MIN_WHALE_COST_BASIS_USD
+        value: "500"
+      - key: TRADER_BATCH_SIZE
+        value: "8"
+      - key: SCAN_INTERVAL_SECONDS
+        value: "60"
+      - key: POSITION_CHECK_INTERVAL_SECONDS
+        value: "5"
+      - key: RECONCILE_INTERVAL_SECONDS
+        value: "900"
+
+      # ---- FOMO API credit budget (free tier: 250,000/month) ----
+      # The websocket carries live signals (push, not metered per message). These REST
+      # intervals are the safety net for websocket downtime. At these values the bot uses
+      # ~150,000 credits/month (60% of the free tier). Polling /v2/alerts every minute
+      # would cost 180,000/DAY and exhaust the month in under two days.
+      - key: PREFER_WEBSOCKET
+        value: "true"
+      - key: ALERT_POLL_INTERVAL_SECONDS
+        value: "7200"
+      - key: LEADERBOARD_REFRESH_SECONDS
+        value: "43200"
+      - key: LEADERBOARD_WINDOWS
+        value: 24h,7d
+      # Only ~8% of traders in the alerts feed are on any leaderboard. Resolving one
+      # costs 2,500 credits and is cached permanently, so this is budgeted per day.
+      - key: RESOLVE_UNKNOWN_TRADERS
+        value: "true"
+      - key: MAX_TRADER_RESOLUTIONS_PER_DAY
+        value: "1"
+      # Copying strangers with no skill filter is what made the old trust score useless.
+      - key: ALLOW_UNVERIFIED_TRADERS
+        value: "false"
+      # Mirror the whale's EXIT too, not just their entry.
+      - key: MIRROR_WHALE_SELLS
+        value: "true"
+      - key: MIRROR_SELL_MIN_FRACTION
+        value: "0.25"
+      - key: ALLOWED_CHAINS
+        value: solana
+      - key: LIVE_SOLANA_ONLY
+        value: "true"
+
+      # ---- Gas management (the fix for "cannot buy any new token") ----
+      - key: GAS_FLOOR_SOL
+        value: "0.012"
+      - key: GAS_TARGET_SOL
+        value: "0.035"
+      - key: GAS_TOPUP_MAX_USDC
+        value: "6"
+      - key: AUTO_RECLAIM_RENT
+        value: "true"
+
+      # ---- Execution slippage ----
+      - key: ENTRY_SLIPPAGE_BPS
+        value: "250"
+      - key: EXIT_SLIPPAGE_BPS
+        value: "500"
+      - key: PRIORITY_FEE_CAP_LAMPORTS
+        value: "25000"
+
+      - key: LOG_LEVEL
+        value: INFO

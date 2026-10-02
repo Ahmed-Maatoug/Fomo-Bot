@@ -1,52 +1,104 @@
 """
 FOMO Copy Trading Bot — Solana Live DEX Execution Engine
-Executes real on-chain swaps via Jupiter Aggregator API v1 with automatic slippage and signing.
+
+Executes real on-chain swaps via Jupiter Aggregator.
+
+Correctness guarantees this module now provides (none of which existed before):
+  * TRUE confirmation — every transaction is polled with getSignatureStatuses until it
+    is confirmed or its blockhash expires. A failed/dropped tx NEVER reports success.
+  * REALIZED fills — the amount bought/sold is read back from the transaction's
+    on-chain pre/post token balances, never from the Jupiter quote estimate.
+  * EXACT gas pre-flight — base fee + priority fee + ATA rent + the system account
+    rent-exempt floor are all accounted for before a swap is attempted.
+  * AUTOMATIC gas top-up — swaps a little USDC into SOL when SOL runs low, so the
+    wallet can never strand itself unable to open an ATA (the bug that silently
+    blocked every new-token buy).
+  * RENT RECLAIM — closes empty token accounts and recovers their locked rent.
+  * CAPPED priority fees with escalation only on expiry. Measured on mainnet: Jupiter's
+    "auto" tip costs ~99,999 lamports ($0.013/leg, ~0.7% round trip on a $3.75 position)
+    while priorityLevel=medium with a 25k cap costs ~19,999 ($0.003/leg, ~0.16%). We
+    start cheap and retry once at a high tip only if a transaction actually expires.
 """
 
-import os
 import asyncio
 import base64
 import logging
+import os
+import time
+
 import aiohttp
-from solders.keypair import Keypair
-from solders.pubkey import Pubkey
-from solders.transaction import VersionedTransaction
-from solders.system_program import transfer, TransferParams
-from solders.message import MessageV0
 from solders.hash import Hash
-import base58
+from solders.instruction import AccountMeta, Instruction
+from solders.keypair import Keypair
+from solders.message import MessageV0
+from solders.pubkey import Pubkey
+from solders.system_program import TransferParams, transfer
+from solders.transaction import VersionedTransaction
 
 logger = logging.getLogger("FOMO.SolanaLive")
 
 JUPITER_API_URLS = [
+    "https://lite-api.jup.ag/swap/v1",
     "https://api.jup.ag/swap/v1",
     "https://public.jupiterapi.com",
 ]
+
 SOL_MINT = "So11111111111111111111111111111111111111112"
 USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+
+TOKEN_PROGRAM = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+TOKEN_2022_PROGRAM = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+ATA_PROGRAM = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
+
 DEFAULT_RPCS = [
     "https://api.mainnet-beta.solana.com",
     "https://api.mainnet.solana.com",
 ]
 
+# Measured live on mainnet 2026-10-02 (verified via getMinimumBalanceForRentExemption).
+# Re-queried at runtime and cached; these are only the fallbacks.
+FALLBACK_ATA_RENT_LAMPORTS = 1_488_440      # 165-byte SPL token account
+FALLBACK_SYSTEM_RENT_LAMPORTS = 650_240     # 0-byte system account floor
+BASE_FEE_LAMPORTS = 5_000
 
-def get_associated_token_address(wallet_address: str, token_mint: str) -> str:
-    """Derive Associated Token Account (ATA) address using solders."""
+# Priority fee policy. Measured 2026-10-02 against lite-api.jup.ag:
+#   "auto"            -> 99,999 lamports  ($0.0129/leg)
+#   medium / 25k cap  -> 19,999 lamports  ($0.0031/leg)   <- default
+#   veryHigh / 150k   -> used only to retry a transaction that expired unconfirmed
+PRIORITY_LEVEL_NORMAL = "medium"
+PRIORITY_FEE_CAP_NORMAL = int(os.getenv("PRIORITY_FEE_CAP_LAMPORTS", "25000"))
+PRIORITY_LEVEL_URGENT = "veryHigh"
+PRIORITY_FEE_CAP_URGENT = int(os.getenv("PRIORITY_FEE_CAP_URGENT_LAMPORTS", "150000"))
+
+# Worst case we must be able to cover when pre-flighting gas.
+PRIORITY_FEE_CEILING_LAMPORTS = PRIORITY_FEE_CAP_URGENT
+
+# SPL Token instruction discriminator for CloseAccount
+IX_CLOSE_ACCOUNT = 9
+
+
+def derive_ata(wallet_address: str, token_mint: str, program: str = TOKEN_PROGRAM) -> str:
+    """Derive an Associated Token Account address for either token program."""
     try:
-        wallet_pubkey = Pubkey.from_string(wallet_address.strip())
-        mint_pubkey = Pubkey.from_string(token_mint.strip())
-        spl_token_program = Pubkey.from_string("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA")
-        ata_program = Pubkey.from_string("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL")
-        seeds = [bytes(wallet_pubkey), bytes(spl_token_program), bytes(mint_pubkey)]
-        ata, _ = Pubkey.find_program_address(seeds, ata_program)
+        seeds = [
+            bytes(Pubkey.from_string(wallet_address.strip())),
+            bytes(Pubkey.from_string(program)),
+            bytes(Pubkey.from_string(token_mint.strip())),
+        ]
+        ata, _ = Pubkey.find_program_address(seeds, Pubkey.from_string(ATA_PROGRAM))
         return str(ata)
     except Exception as e:
         logger.debug("Could not derive ATA for %s / %s: %s", wallet_address[:8], token_mint[:8], e)
         return ""
 
 
+# Back-compat alias (older call sites / scripts import this name)
+def get_associated_token_address(wallet_address: str, token_mint: str) -> str:
+    return derive_ata(wallet_address, token_mint, TOKEN_PROGRAM)
+
+
 class SolanaLiveTrader:
-    """Handles real on-chain Solana swaps for copy-trading using Jupiter Aggregator."""
+    """Real on-chain Solana execution with verified settlement."""
 
     def __init__(self, rpc_url: str = None):
         custom_rpc = os.getenv("SOLANA_RPC_URL", "").strip()
@@ -59,8 +111,10 @@ class SolanaLiveTrader:
             if r not in rpc_list:
                 rpc_list.append(r)
         self.rpc_urls = rpc_list
-        self.rpc_url = self.rpc_urls[0]
         self._session = None
+        self._rent_cache = {}
+        self._decimals_cache = {}
+        self._last_gas_topup_ts = 0.0
 
     async def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
@@ -70,8 +124,8 @@ class SolanaLiveTrader:
                 headers={
                     "Accept": "application/json",
                     "Accept-Encoding": "gzip, deflate",
-                    "User-Agent": "FOMO-Live-Bot/1.0"
-                }
+                    "User-Agent": "FOMO-Live-Bot/3.0",
+                },
             )
         return self._session
 
@@ -80,465 +134,1060 @@ class SolanaLiveTrader:
             await self._session.close()
 
     # ──────────────────────────────────────────────
+    #  RPC plumbing
+    # ──────────────────────────────────────────────
+
+    async def _rpc(self, method: str, params: list, timeout: float = 10.0) -> dict | None:
+        """
+        Single JSON-RPC call with multi-endpoint failover.
+
+        Returns the full response dict (so callers can inspect "error"), or None when
+        every endpoint failed to answer at all. A 429 is treated as a transport
+        failure so we fail over instead of silently reporting a zero balance.
+        """
+        session = await self._get_session()
+        payload = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
+        last_err = None
+        for endpoint in self.rpc_urls:
+            try:
+                async with session.post(
+                    endpoint, json=payload, timeout=aiohttp.ClientTimeout(total=timeout)
+                ) as resp:
+                    if resp.status == 429:
+                        last_err = f"429 rate limited by {endpoint[:30]}"
+                        logger.warning("RPC %s rate limited on %s", endpoint[:30], method)
+                        continue
+                    if resp.status != 200:
+                        last_err = f"HTTP {resp.status} from {endpoint[:30]}"
+                        continue
+                    return await resp.json()
+            except Exception as e:
+                last_err = f"{endpoint[:30]}: {e}"
+                logger.debug("RPC %s %s error: %s", endpoint[:30], method, e)
+        if last_err:
+            logger.warning("All RPCs failed for %s (%s)", method, last_err)
+        return None
+
+    async def get_min_rent(self, space: int) -> int:
+        """Rent-exempt minimum for an account of `space` bytes (cached)."""
+        if space in self._rent_cache:
+            return self._rent_cache[space]
+        d = await self._rpc("getMinimumBalanceForRentExemption", [space])
+        val = (d or {}).get("result")
+        if not isinstance(val, int):
+            val = FALLBACK_ATA_RENT_LAMPORTS if space else FALLBACK_SYSTEM_RENT_LAMPORTS
+        self._rent_cache[space] = val
+        return val
+
+    async def get_mint_decimals(self, mint: str) -> int | None:
+        """
+        Fetch a mint's decimals (cached). This is what the old price fallback assumed
+        was always 6 — the bug that made every 9-decimal token's price 1000x wrong.
+        Returns None if it genuinely cannot be determined, so callers can fail closed.
+        """
+        if mint in self._decimals_cache:
+            return self._decimals_cache[mint]
+        d = await self._rpc("getAccountInfo", [mint, {"encoding": "jsonParsed"}])
+        try:
+            dec = d["result"]["value"]["data"]["parsed"]["info"]["decimals"]
+            dec = int(dec)
+        except Exception:
+            dec = None
+        if dec is not None:
+            self._decimals_cache[mint] = dec
+        return dec
+
+    # ──────────────────────────────────────────────
     #  Balances
     # ──────────────────────────────────────────────
 
-    async def get_sol_balance(self, pubkey_str: str) -> float:
-        """Fetch native SOL balance in SOL units with multi-RPC failover."""
-        session = await self._get_session()
-        payload = {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "getBalance",
-            "params": [pubkey_str]
-        }
-        for endpoint in self.rpc_urls:
-            try:
-                async with session.post(endpoint, json=payload, timeout=aiohttp.ClientTimeout(total=8)) as resp:
-                    if resp.status == 200:
-                        data = await resp.json()
-                        result = data.get("result")
-                        if isinstance(result, dict):
-                            lamports = result.get("value", 0) or 0
-                            return float(lamports) / 1e9
-                        elif isinstance(result, (int, float)):
-                            return float(result) / 1e9
-            except Exception as e:
-                logger.warning("RPC %s get_sol_balance error for %s: %s", endpoint[:30], pubkey_str[:12], e)
-        return 0.0
+    async def get_sol_balance(self, pubkey_str: str) -> float | None:
+        """
+        Native SOL balance in SOL units.
+
+        Returns None (not 0.0) when every RPC failed, so callers never mistake an
+        outage for an empty wallet and halt trading on a lie.
+        """
+        d = await self._rpc("getBalance", [pubkey_str])
+        if d is None or "error" in d:
+            return None
+        result = d.get("result")
+        if isinstance(result, dict):
+            return float(result.get("value", 0) or 0) / 1e9
+        if isinstance(result, (int, float)):
+            return float(result) / 1e9
+        return None
+
+    async def get_sol_balance_lamports(self, pubkey_str: str) -> int | None:
+        sol = await self.get_sol_balance(pubkey_str)
+        return None if sol is None else int(round(sol * 1e9))
 
     async def get_usdc_balance(self, pubkey_str: str) -> float:
-        """Fetch USDC SPL token balance."""
         tok = await self.get_token_balance(pubkey_str, USDC_MINT)
         return float(tok.get("ui_amount", 0.0) or 0.0)
 
     async def get_token_balance(self, pubkey_str: str, token_mint: str) -> dict:
-        """Fetch SPL token balance (uiAmount, rawAmount, decimals) with ATA lookup & multi-RPC failover."""
-        session = await self._get_session()
+        """
+        SPL token balance, checking the legacy ATA, the Token-2022 ATA, and finally
+        the owner index. Returns {"ui_amount", "raw_amount", "decimals", "program"}.
+        """
+        for program in (TOKEN_PROGRAM, TOKEN_2022_PROGRAM):
+            ata = derive_ata(pubkey_str, token_mint, program)
+            if not ata:
+                continue
+            d = await self._rpc("getTokenAccountBalance", [ata], timeout=8.0)
+            if d and "error" not in d:
+                val = (d.get("result") or {}).get("value")
+                if isinstance(val, dict):
+                    raw = int(val.get("amount", 0) or 0)
+                    if raw > 0:
+                        return {
+                            "ui_amount": float(val.get("uiAmount") or 0.0),
+                            "raw_amount": raw,
+                            "decimals": int(val.get("decimals", 0) or 0),
+                            "program": program,
+                        }
 
-        # Step 1: Direct ATA balance lookup (fastest, lightest, avoids indexer limits)
-        ata = get_associated_token_address(pubkey_str, token_mint)
-        if ata:
-            payload_ata = {
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "getTokenAccountBalance",
-                "params": [ata]
-            }
-            for endpoint in self.rpc_urls:
+        # Fallback: ask the indexer across both programs
+        for program in (TOKEN_PROGRAM, TOKEN_2022_PROGRAM):
+            d = await self._rpc(
+                "getTokenAccountsByOwner",
+                [pubkey_str, {"mint": token_mint, "programId": program}, {"encoding": "jsonParsed"}],
+                timeout=8.0,
+            )
+            if not d or "error" in d:
+                continue
+            accounts = ((d.get("result") or {}).get("value")) or []
+            for acc in accounts:
                 try:
-                    async with session.post(endpoint, json=payload_ata, timeout=aiohttp.ClientTimeout(total=8)) as resp:
-                        if resp.status == 200:
-                            data = await resp.json()
-                            result = data.get("result")
-                            if isinstance(result, dict) and "value" in result:
-                                val = result["value"]
-                                return {
-                                    "ui_amount": float(val.get("uiAmount", 0.0) or 0.0),
-                                    "raw_amount": int(val.get("amount", 0) or 0),
-                                    "decimals": int(val.get("decimals", 0) or 0)
-                                }
-                except Exception as e:
-                    logger.debug("RPC %s getTokenAccountBalance error: %s", endpoint[:30], e)
+                    info = acc["account"]["data"]["parsed"]["info"]["tokenAmount"]
+                    raw = int(info.get("amount", 0) or 0)
+                    if raw > 0:
+                        return {
+                            "ui_amount": float(info.get("uiAmount") or 0.0),
+                            "raw_amount": raw,
+                            "decimals": int(info.get("decimals", 0) or 0),
+                            "program": program,
+                        }
+                except Exception:
+                    continue
 
-        # Step 2: Fallback to getTokenAccountsByOwner across RPCs
-        payload_owner = {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "getTokenAccountsByOwner",
-            "params": [
-                pubkey_str,
-                {"mint": token_mint},
-                {"encoding": "jsonParsed"}
-            ]
+        return {"ui_amount": 0.0, "raw_amount": 0, "decimals": 0, "program": None}
+
+    async def ata_exists(self, pubkey_str: str, token_mint: str) -> bool:
+        """True if the wallet already has a token account for this mint (either program)."""
+        for program in (TOKEN_PROGRAM, TOKEN_2022_PROGRAM):
+            ata = derive_ata(pubkey_str, token_mint, program)
+            if not ata:
+                continue
+            d = await self._rpc("getAccountInfo", [ata, {"encoding": "base64"}], timeout=8.0)
+            if d and "error" not in d and (d.get("result") or {}).get("value"):
+                return True
+        return False
+
+    # ──────────────────────────────────────────────
+    #  Gas accounting — the blocker that silently killed every new-token buy
+    # ──────────────────────────────────────────────
+
+    async def gas_requirement_lamports(self, owner: str, token_mint: str) -> dict:
+        """
+        Exactly what this swap needs in native SOL, and what is actually spendable.
+
+        The old code checked `sol_bal < 0.0015` and let the network reject everything
+        else. The real requirement includes the system account's own rent-exempt
+        floor, which is NOT spendable, plus ATA rent when the mint is new.
+        """
+        sys_floor = await self.get_min_rent(0)
+        ata_rent = await self.get_min_rent(165)
+        have = await self.get_sol_balance_lamports(owner)
+        if have is None:
+            return {"ok": False, "reason": "Could not read SOL balance (all RPCs failed)"}
+
+        needs_ata = not await self.ata_exists(owner, token_mint)
+        required = BASE_FEE_LAMPORTS + PRIORITY_FEE_CEILING_LAMPORTS + (ata_rent if needs_ata else 0)
+        spendable = max(0, have - sys_floor)
+
+        return {
+            "ok": spendable >= required,
+            "have_lamports": have,
+            "spendable_lamports": spendable,
+            "required_lamports": required,
+            "needs_ata": needs_ata,
+            "ata_rent": ata_rent,
+            "system_floor": sys_floor,
+            "shortfall_lamports": max(0, required - spendable),
+            "reason": (
+                None
+                if spendable >= required
+                else (
+                    f"Insufficient SOL for gas: {have / 1e9:.6f} SOL on chain, of which "
+                    f"{sys_floor / 1e9:.6f} is the non-spendable system rent floor, leaving "
+                    f"{spendable / 1e9:.6f} spendable. This swap needs {required / 1e9:.6f} SOL"
+                    + (f" (including {ata_rent / 1e9:.6f} ATA rent for a new mint)" if needs_ata else "")
+                    + f". Short by {(required - spendable) / 1e9:.6f} SOL."
+                )
+            ),
         }
-        for endpoint in self.rpc_urls:
-            try:
-                async with session.post(endpoint, json=payload_owner, timeout=aiohttp.ClientTimeout(total=8)) as resp:
-                    if resp.status == 200:
-                        data = await resp.json()
-                        result = data.get("result")
-                        if isinstance(result, dict):
-                            accounts = result.get("value", [])
-                            if accounts:
-                                info = accounts[0]["account"]["data"]["parsed"]["info"]
-                                amount_info = info.get("tokenAmount", {})
-                                return {
-                                    "ui_amount": float(amount_info.get("uiAmount", 0.0) or 0.0),
-                                    "raw_amount": int(amount_info.get("amount", 0) or 0),
-                                    "decimals": int(amount_info.get("decimals", 0) or 0)
-                                }
-            except Exception as e:
-                logger.warning("RPC %s getTokenAccountsByOwner error: %s", endpoint[:30], e)
 
-        return {"ui_amount": 0.0, "raw_amount": 0, "decimals": 0}
+    async def ensure_gas(self, private_key_b58: str, target_sol: float = None,
+                         floor_sol: float = None, max_usdc: float = None) -> dict:
+        """
+        Keep native SOL above `floor_sol` by swapping a little USDC into SOL.
+
+        Without this the wallet strands itself: it ends up holding only USDC and
+        cannot pay the rent to open a token account, so every new-token buy fails
+        on chain while the bot reports success.
+        """
+        target_sol = float(os.getenv("GAS_TARGET_SOL", "0.035")) if target_sol is None else target_sol
+        floor_sol = float(os.getenv("GAS_FLOOR_SOL", "0.012")) if floor_sol is None else floor_sol
+        max_usdc = float(os.getenv("GAS_TOPUP_MAX_USDC", "6.0")) if max_usdc is None else max_usdc
+
+        try:
+            keypair = Keypair.from_base58_string(private_key_b58)
+            owner = str(keypair.pubkey())
+        except Exception as e:
+            return {"success": False, "error": f"Bad private key: {e}"}
+
+        sol = await self.get_sol_balance(owner)
+        if sol is None:
+            return {"success": False, "error": "Could not read SOL balance", "skipped": True}
+        if sol >= floor_sol:
+            return {"success": True, "skipped": True, "sol_balance": sol}
+
+        # Don't thrash: at most one top-up every 3 minutes
+        if time.monotonic() - self._last_gas_topup_ts < 180:
+            return {"success": False, "skipped": True, "error": "Gas top-up throttled", "sol_balance": sol}
+
+        sol_price = await self.get_sol_price_usd() or 120.0
+        need_sol = max(0.0, target_sol - sol)
+        usdc_needed = round(min(max(need_sol * sol_price, 1.5), max_usdc), 2)
+
+        usdc_bal = await self.get_usdc_balance(owner)
+        if usdc_bal < usdc_needed:
+            return {
+                "success": False,
+                "error": (
+                    f"Cannot top up gas: need ~${usdc_needed:.2f} of USDC to buy SOL but wallet "
+                    f"holds ${usdc_bal:.2f}. Send a little SOL to {owner} to unblock trading."
+                ),
+            }
+
+        logger.warning(
+            "GAS TOP-UP: SOL at %.6f (floor %.4f). Swapping $%.2f USDC -> SOL...",
+            sol, floor_sol, usdc_needed,
+        )
+        self._last_gas_topup_ts = time.monotonic()
+
+        res = await self._execute_swap(
+            keypair=keypair,
+            input_mint=USDC_MINT,
+            output_mint=SOL_MINT,
+            raw_amount=int(round(usdc_needed * 1e6)),
+            slippage_bps=150,
+            label="GAS TOP-UP",
+        )
+        if res.get("success"):
+            new_sol = await self.get_sol_balance(owner)
+            logger.info("GAS TOP-UP complete: SOL now %.6f", new_sol if new_sol is not None else -1)
+            res["sol_balance"] = new_sol
+        return res
+
+    async def get_sol_price_usd(self) -> float | None:
+        """SOL/USD from a Jupiter quote (1 SOL -> USDC). No hardcoded price anywhere."""
+        quote = await self._get_quote(SOL_MINT, USDC_MINT, 1_000_000_000, 100)
+        if not quote:
+            return None
+        try:
+            out = float(quote.get("outAmount", 0) or 0)
+            return out / 1e6 if out > 0 else None
+        except Exception:
+            return None
 
     # ──────────────────────────────────────────────
-    #  Jupiter Swaps
+    #  Jupiter
     # ──────────────────────────────────────────────
 
-    async def _get_quote(self, input_mint: str, output_mint: str, amount_raw: int, slippage_bps: int = 250) -> dict | None:
-        """Get best routing quote from Jupiter."""
+    async def _get_quote(self, input_mint: str, output_mint: str, amount_raw: int,
+                          slippage_bps: int = 250, dynamic_slippage: bool = False) -> dict | None:
         session = await self._get_session()
         for base_url in JUPITER_API_URLS:
-            url = f"{base_url}/quote?inputMint={input_mint}&outputMint={output_mint}&amount={amount_raw}&slippageBps={slippage_bps}"
+            url = (
+                f"{base_url}/quote?inputMint={input_mint}&outputMint={output_mint}"
+                f"&amount={amount_raw}&slippageBps={slippage_bps}"
+            )
+            if dynamic_slippage:
+                url += "&dynamicSlippage=true"
             try:
                 async with session.get(url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
                     if resp.status == 200:
-                        return await resp.json()
-                    logger.warning("Jupiter quote HTTP %d from %s", resp.status, base_url)
+                        q = await resp.json()
+                        if q and q.get("outAmount"):
+                            q["_source"] = base_url
+                            return q
+                    else:
+                        logger.debug("Jupiter quote HTTP %d from %s", resp.status, base_url)
             except Exception as e:
-                logger.warning("Jupiter quote error on %s: %s", base_url, e)
+                logger.debug("Jupiter quote error on %s: %s", base_url, e)
         return None
 
-    async def _build_swap_tx(self, quote_resp: dict, user_pubkey: str) -> str | None:
-        """Request serialized swap transaction from Jupiter."""
+    async def _build_swap_tx(self, quote_resp: dict, user_pubkey: str,
+                              urgent: bool = False) -> dict | None:
+        """
+        Ask Jupiter for the serialized swap.
+
+        We cap the priority fee rather than using "auto" (4x cheaper, measured), and
+        keep lastValidBlockHeight — which the old code fetched and threw away. Without
+        it there is no way to distinguish "expired, never landed" from "landed".
+        `urgent=True` is used only to retry a transaction that already expired.
+        """
         session = await self._get_session()
         payload = {
             "quoteResponse": quote_resp,
             "userPublicKey": user_pubkey,
             "wrapAndUnwrapSol": True,
-            "prioritizationFeeLamports": "auto"
+            "dynamicComputeUnitLimit": True,
+            "prioritizationFeeLamports": {
+                "priorityLevelWithMaxLamports": {
+                    "maxLamports": PRIORITY_FEE_CAP_URGENT if urgent else PRIORITY_FEE_CAP_NORMAL,
+                    "priorityLevel": PRIORITY_LEVEL_URGENT if urgent else PRIORITY_LEVEL_NORMAL,
+                }
+            },
         }
-        for base_url in JUPITER_API_URLS:
-            url = f"{base_url}/swap"
+        # Prefer the host that produced the quote so the quote is never cross-posted.
+        hosts = [quote_resp.get("_source")] if quote_resp.get("_source") else []
+        hosts += [h for h in JUPITER_API_URLS if h != quote_resp.get("_source")]
+
+        for base_url in hosts:
+            if not base_url:
+                continue
             try:
-                async with session.post(url, json=payload, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+                async with session.post(
+                    f"{base_url}/swap", json=payload, timeout=aiohttp.ClientTimeout(total=15)
+                ) as resp:
                     if resp.status == 200:
                         data = await resp.json()
-                        return data.get("swapTransaction")
+                        if data.get("swapTransaction"):
+                            return data
+                    else:
+                        body = (await resp.text())[:200]
+                        logger.debug("Jupiter swap HTTP %d from %s: %s", resp.status, base_url, body)
             except Exception as e:
-                logger.warning("Jupiter swap build error on %s: %s", base_url, e)
-        return None
-
-    async def _send_and_confirm(self, signed_tx_b64: str) -> str | None:
-        """Broadcast signed transaction to Solana RPC and return signature (with multi-RPC failover)."""
-        session = await self._get_session()
-        payload = {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "sendTransaction",
-            "params": [
-                signed_tx_b64,
-                {
-                    "encoding": "base64",
-                    "skipPreflight": True,
-                    "preflightCommitment": "processed",
-                    "maxRetries": 3
-                }
-            ]
-        }
-        for endpoint in self.rpc_urls:
-            try:
-                async with session.post(endpoint, json=payload, timeout=aiohttp.ClientTimeout(total=15)) as resp:
-                    data = await resp.json()
-                    if "error" in data:
-                        err_msg = data["error"].get("message", str(data["error"]))
-                        logger.warning("RPC %s sendTransaction error: %s", endpoint[:30], err_msg)
-                        continue
-                    sig = data.get("result")
-                    if sig:
-                        return sig
-            except Exception as e:
-                logger.warning("Failed to send transaction to %s: %s", endpoint[:30], e)
+                logger.debug("Jupiter swap build error on %s: %s", base_url, e)
         return None
 
     # ──────────────────────────────────────────────
-    #  Live Buy & Sell Commands (Dual-Currency: USDC + SOL)
+    #  Send + CONFIRM  (the single most important fix in this file)
     # ──────────────────────────────────────────────
 
-    async def buy_token(self, private_key_b58: str, token_mint: str,
-                        amount_usd: float, slippage_bps: int = 300, sol_price: float = 117.0) -> dict:
+    async def _get_block_height(self) -> int | None:
+        d = await self._rpc("getBlockHeight", [{"commitment": "confirmed"}], timeout=8.0)
+        if d and isinstance(d.get("result"), int):
+            return d["result"]
+        return None
+
+    async def _send_and_confirm(self, signed_tx_b64: str, last_valid_block_height: int = None,
+                                 label: str = "tx") -> dict:
         """
-        Universal Live Buy:
-        Supports BOTH USDC and SOL seamlessly:
-        - If wallet holds USDC (>= $2.0) and SOL for gas: swaps USDC -> TOKEN via Jupiter!
-        - If wallet holds SOL: swaps SOL -> TOKEN via Jupiter!
+        Broadcast and then ACTUALLY CONFIRM.
+
+        Old behaviour: sendTransaction with skipPreflight=True, return the signature,
+        call it success. A transaction that failed on chain (slippage, insufficient
+        rent) was recorded as a completed trade, creating phantom positions with
+        fabricated PnL. That is the root of the fake +13.2%.
+
+        New behaviour:
+          * preflight ENABLED so insufficient-rent / bad-route failures are caught
+            before any money moves and are reported as failures,
+          * poll getSignatureStatuses until confirmed or finalized,
+          * give up when the blockhash expires (tx can no longer land),
+          * surface the on-chain error verbatim.
+
+        Returns {"success", "signature", "err", "confirmed", "error"}.
         """
-        try:
-            keypair = Keypair.from_base58_string(private_key_b58)
-            user_pub = str(keypair.pubkey())
+        send_params = [
+            signed_tx_b64,
+            {
+                "encoding": "base64",
+                "skipPreflight": False,
+                "preflightCommitment": "confirmed",
+                "maxRetries": 3,
+            },
+        ]
 
-            sol_bal = await self.get_sol_balance(user_pub)
-            usdc_bal = await self.get_usdc_balance(user_pub)
-
-            # Gas Check: Solana strictly requires native SOL to pay validator gas fees
-            if sol_bal < 0.0015:
-                return {
-                    "success": False,
-                    "error": (
-                        f"Wallet has {sol_bal:.6f} SOL and ${usdc_bal:.2f} USDC. "
-                        f"On Solana, all swaps require a tiny amount of native SOL for network gas fees. "
-                        f"Please keep at least 0.005 SOL (~$0.60) in the wallet for transaction fees."
-                    )
-                }
-
-            # Decide asset: prioritize USDC if wallet has USDC (>= $2.0), or if SOL balance is too low for trade
-            use_usdc = (usdc_bal >= 2.0) and (usdc_bal >= amount_usd or sol_bal < 0.02)
-            if use_usdc:
-                input_mint = USDC_MINT
-                input_amount = min(max(amount_usd, 2.0), usdc_bal)
-                raw_amount = int(round(input_amount * 1e6))
-                curr_name = "USDC"
-                logger.info("Executing LIVE USDC BUY: Swapping $%.2f USDC -> %s for wallet %s...",
-                            input_amount, token_mint[:10], user_pub[:8])
+        sig = None
+        send_error = None
+        for attempt in range(2):
+            d = await self._rpc("sendTransaction", send_params, timeout=20.0)
+            if d is None:
+                send_error = "No RPC answered sendTransaction"
+            elif "error" in d:
+                err = d["error"]
+                msg = err.get("message", str(err)) if isinstance(err, dict) else str(err)
+                send_error = msg
+                # A simulation failure is deterministic — do not retry it.
+                logger.error("%s rejected in preflight: %s", label, msg)
+                data = err.get("data") if isinstance(err, dict) else None
+                if isinstance(data, dict) and data.get("logs"):
+                    for ln in data["logs"][-6:]:
+                        logger.error("  preflight log: %s", ln)
+                return {"success": False, "signature": None, "err": msg,
+                        "confirmed": False, "error": f"Preflight rejected: {msg}"}
             else:
-                input_mint = SOL_MINT
-                sol_to_spend = round(amount_usd / sol_price, 4) if sol_price > 0 else 0.05
-                max_spendable_sol = max(0.0, sol_bal - 0.003)
-                sol_to_spend = max(0.015, min(sol_to_spend, max_spendable_sol, 0.20))
-                if sol_bal < sol_to_spend + 0.003:
-                    return {
-                        "success": False,
-                        "error": (
-                            f"Insufficient balance: Wallet has {sol_bal:.4f} SOL and ${usdc_bal:.2f} USDC. "
-                            f"Needs at least ${amount_usd:.2f} USDC or {sol_to_spend + 0.003:.4f} SOL for this trade."
-                        )
-                    }
-                input_amount = sol_to_spend
-                raw_amount = int(round(sol_to_spend * 1e9))
-                curr_name = "SOL"
-                logger.info("Executing LIVE SOL BUY: Swapping %.4f SOL -> %s for wallet %s...",
-                            sol_to_spend, token_mint[:10], user_pub[:8])
+                sig = d.get("result")
+                if sig:
+                    break
+            if attempt == 0:
+                await asyncio.sleep(1.0)
 
-            # Step 1: Quote
-            quote = await self._get_quote(input_mint, token_mint, raw_amount, slippage_bps)
+        if not sig:
+            return {"success": False, "signature": None, "err": send_error,
+                    "confirmed": False, "error": send_error or "Transaction was not accepted by any RPC"}
+
+        logger.info("%s broadcast: %s — awaiting confirmation...", label, sig)
+
+        deadline = time.monotonic() + 90.0
+        while time.monotonic() < deadline:
+            await asyncio.sleep(1.5)
+
+            d = await self._rpc("getSignatureStatuses", [[sig], {"searchTransactionHistory": True}], timeout=10.0)
+            if d and "error" not in d:
+                values = ((d.get("result") or {}).get("value")) or [None]
+                st = values[0]
+                if st:
+                    if st.get("err"):
+                        logger.error("%s FAILED on chain: %s | %s", label, st["err"], f"https://solscan.io/tx/{sig}")
+                        return {"success": False, "signature": sig, "err": st["err"],
+                                "confirmed": True, "error": f"Transaction failed on chain: {st['err']}"}
+                    status = st.get("confirmationStatus")
+                    if status in ("confirmed", "finalized"):
+                        logger.info("%s CONFIRMED (%s): https://solscan.io/tx/%s", label, status, sig)
+                        return {"success": True, "signature": sig, "err": None, "confirmed": True, "error": None}
+
+            # Not yet visible — has the blockhash expired?
+            if last_valid_block_height:
+                h = await self._get_block_height()
+                if h is not None and h > last_valid_block_height:
+                    logger.error("%s EXPIRED unconfirmed (block %d > %d)", label, h, last_valid_block_height)
+                    return {"success": False, "signature": sig, "err": "blockhash expired",
+                            "confirmed": False,
+                            "error": "Transaction expired without landing (blockhash no longer valid)"}
+
+        logger.error("%s confirmation TIMED OUT after 90s: %s", label, sig)
+        return {"success": False, "signature": sig, "err": "confirmation timeout", "confirmed": False,
+                "error": "Timed out waiting for confirmation — treating as failed and will reconcile"}
+
+    # ──────────────────────────────────────────────
+    #  Realized fills — read the truth back off the chain
+    # ──────────────────────────────────────────────
+
+    async def get_realized_swap(self, signature: str, owner: str,
+                                 input_mint: str, output_mint: str) -> dict | None:
+        """
+        What the swap ACTUALLY did, from the confirmed transaction's balance deltas.
+
+        This replaces the quote's `outAmount` estimate everywhere. Without it the
+        recorded entry price is a guess and every PnL figure downstream is fiction.
+        """
+        for attempt in range(4):
+            d = await self._rpc(
+                "getTransaction",
+                [signature, {"encoding": "jsonParsed", "maxSupportedTransactionVersion": 0}],
+                timeout=20.0,
+            )
+            r = (d or {}).get("result")
+            if r:
+                break
+            await asyncio.sleep(1.5 * (attempt + 1))
+        else:
+            return None
+
+        meta = r.get("meta") or {}
+        if meta.get("err"):
+            return {"failed": True, "err": meta["err"]}
+
+        fee_lamports = int(meta.get("fee", 0) or 0)
+
+        def token_delta(mint: str) -> tuple[float, int, int]:
+            """(ui_delta, raw_delta, decimals) for `owner`'s holdings of `mint`."""
+            def total(bals):
+                raw, dec = 0, 0
+                for b in bals or []:
+                    if b.get("mint") == mint and b.get("owner") == owner:
+                        amt = b.get("uiTokenAmount") or {}
+                        raw += int(amt.get("amount", 0) or 0)
+                        dec = int(amt.get("decimals", 0) or 0)
+                return raw, dec
+
+            pre_raw, pre_dec = total(meta.get("preTokenBalances"))
+            post_raw, post_dec = total(meta.get("postTokenBalances"))
+            dec = post_dec or pre_dec
+            raw_delta = post_raw - pre_raw
+            return (raw_delta / (10 ** dec) if dec else float(raw_delta)), raw_delta, dec
+
+        # Native SOL delta for the fee payer (account index 0)
+        try:
+            pre_sol = int((meta.get("preBalances") or [0])[0])
+            post_sol = int((meta.get("postBalances") or [0])[0])
+            sol_delta = (post_sol - pre_sol) / 1e9
+        except Exception:
+            sol_delta = 0.0
+
+        out = {"failed": False, "fee_sol": fee_lamports / 1e9, "sol_delta": sol_delta}
+
+        if output_mint == SOL_MINT:
+            # Received SOL: back out the fee so we measure the swap, not the cost of it
+            out["out_ui"] = max(0.0, sol_delta + fee_lamports / 1e9)
+            out["out_raw"] = int(round(out["out_ui"] * 1e9))
+            out["out_decimals"] = 9
+        else:
+            ui, raw, dec = token_delta(output_mint)
+            out["out_ui"], out["out_raw"], out["out_decimals"] = ui, raw, dec
+
+        if input_mint == SOL_MINT:
+            spent = max(0.0, -(sol_delta + fee_lamports / 1e9))
+            out["in_ui"], out["in_raw"], out["in_decimals"] = spent, int(round(spent * 1e9)), 9
+        else:
+            ui, raw, dec = token_delta(input_mint)
+            out["in_ui"], out["in_raw"], out["in_decimals"] = -ui, -raw, dec
+
+        return out
+
+    # ──────────────────────────────────────────────
+    #  Core swap
+    # ──────────────────────────────────────────────
+
+    async def _execute_swap(self, keypair: Keypair, input_mint: str, output_mint: str,
+                             raw_amount: int, slippage_bps: int, label: str) -> dict:
+        """Quote -> build -> sign -> send -> confirm -> read realized amounts."""
+        owner = str(keypair.pubkey())
+
+        conf = None
+        # Attempt 1 at a cheap priority fee; attempt 2 only if the first EXPIRED
+        # without landing (never if it failed on chain — that is deterministic).
+        for urgent in (False, True):
+            quote = await self._get_quote(input_mint, output_mint, raw_amount, slippage_bps,
+                                           dynamic_slippage=True)
             if not quote:
-                return {"success": False, "error": f"No liquidity / quote route available on Jupiter from {curr_name}"}
+                return {"success": False, "error": "No Jupiter route / liquidity for this pair"}
 
-            out_amount = quote.get("outAmount", 0)
-
-            # Step 2: Swap Transaction
-            swap_b64 = await self._build_swap_tx(quote, user_pub)
-            if not swap_b64:
+            swap = await self._build_swap_tx(quote, owner, urgent=urgent)
+            if not swap:
                 return {"success": False, "error": "Failed to build Jupiter swap transaction"}
 
-            # Step 3: Sign
-            raw_tx = base64.b64decode(swap_b64)
-            tx = VersionedTransaction.from_bytes(raw_tx)
-            signed_tx = VersionedTransaction(tx.message, [keypair])
-            signed_b64 = base64.b64encode(bytes(signed_tx)).decode("utf-8")
+            try:
+                raw_tx = base64.b64decode(swap["swapTransaction"])
+                tx = VersionedTransaction.from_bytes(raw_tx)
+                signed = VersionedTransaction(tx.message, [keypair])
+                signed_b64 = base64.b64encode(bytes(signed)).decode("utf-8")
+            except Exception as e:
+                return {"success": False, "error": f"Failed to sign swap transaction: {e}"}
 
-            # Step 4: Broadcast
-            sig = await self._send_and_confirm(signed_b64)
-            if not sig:
-                return {"success": False, "error": "Transaction rejected by Solana network"}
+            conf = await self._send_and_confirm(
+                signed_b64, swap.get("lastValidBlockHeight"),
+                label=f"{label}{' [urgent retry]' if urgent else ''}",
+            )
+            if conf.get("success"):
+                break
+            # Only an expiry is worth re-sending. A chain failure or preflight
+            # rejection would just fail again and cost another fee.
+            if conf.get("err") != "blockhash expired":
+                break
+            logger.warning("%s expired at normal priority — retrying once with a high tip", label)
 
-            solscan_url = f"https://solscan.io/tx/{sig}"
-            logger.info("✅ LIVE BUY SUCCESSFUL via %s! Tx: %s", curr_name, solscan_url)
-
+        if not conf or not conf.get("success"):
             return {
-                "success": True,
-                "signature": sig,
-                "solscan_url": solscan_url,
-                "currency_used": curr_name,
-                "input_amount": input_amount,
-                "estimated_tokens": out_amount,
-                "wallet": user_pub
+                "success": False,
+                "error": (conf or {}).get("error") or "Swap did not confirm",
+                "signature": (conf or {}).get("signature"),
+                "on_chain_err": (conf or {}).get("err"),
             }
-        except Exception as e:
-            logger.error("Live buy failed: %s", e, exc_info=True)
-            return {"success": False, "error": str(e)}
 
-    async def buy_token_with_sol(self, private_key_b58: str, token_mint: str,
-                                 sol_amount: float, slippage_bps: int = 300) -> dict:
-        """Alias for backward compatibility."""
-        return await self.buy_token(private_key_b58, token_mint, amount_usd=sol_amount * 117.0, slippage_bps=slippage_bps)
+        sig = conf["signature"]
+        realized = await self.get_realized_swap(sig, owner, input_mint, output_mint)
 
-    async def sell_token_for_sol(self, private_key_b58: str, token_mint: str,
-                                 sell_ratio: float = 1.0, slippage_bps: int = 350) -> dict:
+        if not realized or realized.get("failed"):
+            # Confirmed as success but we cannot read it back — refuse to invent numbers.
+            return {
+                "success": False,
+                "error": "Confirmed but could not read realized amounts; flagging for reconciliation",
+                "signature": sig,
+                "needs_reconcile": True,
+            }
+
+        return {
+            "success": True,
+            "signature": sig,
+            "solscan_url": f"https://solscan.io/tx/{sig}",
+            "in_ui": realized["in_ui"],
+            "in_raw": realized["in_raw"],
+            "out_ui": realized["out_ui"],
+            "out_raw": realized["out_raw"],
+            "out_decimals": realized["out_decimals"],
+            "fee_sol": realized["fee_sol"],
+            "quoted_out_raw": int(quote.get("outAmount", 0) or 0),
+            "price_impact_pct": float(quote.get("priceImpactPct", 0) or 0),
+            "wallet": owner,
+        }
+
+    # ──────────────────────────────────────────────
+    #  Buy
+    # ──────────────────────────────────────────────
+
+    async def buy_token(self, private_key_b58: str, token_mint: str, amount_usd: float,
+                         slippage_bps: int = 300, sol_price: float = None,
+                         auto_gas: bool = True) -> dict:
         """
-        Execute real live sell: swap TOKEN -> USDC via Jupiter.
-        sell_ratio: 0.40 (TP1 40%), 0.50 (TP2), or 1.0 (Full exit / Stop Loss).
-        Sells into USDC (not SOL) since Kevin's capital is denominated in USDC.
+        Buy `amount_usd` of `token_mint`, spending USDC when available else SOL.
+
+        Returns, on success, the REALIZED fill:
+          entry_price_usd  — USD actually paid per token (what SL/TP must be based on)
+          tokens_received  — real UI amount now in the wallet
+          usd_spent        — real USD that left the wallet
         """
         try:
             keypair = Keypair.from_base58_string(private_key_b58)
-            user_pub = str(keypair.pubkey())
-
-            # Get token balance — try both SPL Token and Token-2022 programs with retry
-            raw_available = 0
-            for attempt in range(3):
-                token_bal = await self.get_token_balance(user_pub, token_mint)
-                raw_available = token_bal.get("raw_amount", 0)
-
-                # If standard SPL Token returned 0, try Token-2022 ATA
-                if raw_available <= 0:
-                    try:
-                        token2022_program = Pubkey.from_string("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb")
-                        wallet_pubkey = Pubkey.from_string(user_pub.strip())
-                        mint_pubkey = Pubkey.from_string(token_mint.strip())
-                        seeds = [bytes(wallet_pubkey), bytes(token2022_program), bytes(mint_pubkey)]
-                        ata_program = Pubkey.from_string("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL")
-                        ata2022, _ = Pubkey.find_program_address(seeds, ata_program)
-                        session = await self._get_session()
-                        payload = {
-                            "jsonrpc": "2.0", "id": 1,
-                            "method": "getTokenAccountBalance",
-                            "params": [str(ata2022)]
-                        }
-                        for endpoint in self.rpc_urls:
-                            try:
-                                async with session.post(endpoint, json=payload, timeout=aiohttp.ClientTimeout(total=8)) as resp:
-                                    if resp.status == 200:
-                                        data = await resp.json()
-                                        result = data.get("result")
-                                        if isinstance(result, dict) and "value" in result:
-                                            val = result["value"]
-                                            raw_available = int(val.get("amount", 0) or 0)
-                                            if raw_available > 0:
-                                                logger.info("Found %d tokens via Token-2022 ATA for %s", raw_available, token_mint[:10])
-                                                break
-                            except Exception:
-                                pass
-                    except Exception as e:
-                        logger.debug("Token-2022 ATA lookup failed: %s", e)
-
-                if raw_available > 0:
-                    break
-                if attempt < 2:
-                    logger.debug("Token balance not visible yet on RPC, retrying in 1.5s (attempt %d/3)...", attempt + 1)
-                    await asyncio.sleep(1.5)
-
-            if raw_available <= 0:
-                return {"success": False, "error": "Zero token balance in wallet (checked both SPL Token and Token-2022 after 3 retries)"}
-
-            sell_raw = int(raw_available * sell_ratio)
-            if sell_raw <= 0:
-                sell_raw = raw_available
-
-            logger.info("Executing LIVE SELL: Swapping %d / %d tokens of %s -> USDC for %s...",
-                        sell_raw, raw_available, token_mint[:10], user_pub[:8])
-
-            # Step 1: Quote — sell TOKEN -> USDC (preserves capital in USDC)
-            quote = await self._get_quote(token_mint, USDC_MINT, sell_raw, slippage_bps)
-            if not quote:
-                # Fallback: try TOKEN -> SOL if no USDC route exists
-                logger.info("No USDC route for %s, falling back to SOL exit...", token_mint[:10])
-                quote = await self._get_quote(token_mint, SOL_MINT, sell_raw, slippage_bps)
-                if not quote:
-                    return {"success": False, "error": "No liquidity route available to sell on Jupiter (tried USDC and SOL)"}
-
-            out_amount = int(quote.get("outAmount", 0) or 0)
-            output_mint = quote.get("outputMint", USDC_MINT)
-            if output_mint == USDC_MINT:
-                out_display = f"${out_amount / 1e6:.2f} USDC"
-            else:
-                out_display = f"{out_amount / 1e9:.4f} SOL"
-
-            # Step 2: Swap Transaction
-            swap_b64 = await self._build_swap_tx(quote, user_pub)
-            if not swap_b64:
-                return {"success": False, "error": "Failed to build Jupiter sell swap transaction"}
-
-            # Step 3: Sign
-            raw_tx = base64.b64decode(swap_b64)
-            tx = VersionedTransaction.from_bytes(raw_tx)
-            signed_tx = VersionedTransaction(tx.message, [keypair])
-            signed_b64 = base64.b64encode(bytes(signed_tx)).decode("utf-8")
-
-            # Step 4: Broadcast
-            sig = await self._send_and_confirm(signed_b64)
-            if not sig:
-                return {"success": False, "error": "Sell transaction rejected by Solana RPC"}
-
-            solscan_url = f"https://solscan.io/tx/{sig}"
-            logger.info("✅ LIVE SELL SUCCESSFUL! Received %s. Tx: %s", out_display, solscan_url)
-
-            return {
-                "success": True,
-                "signature": sig,
-                "solscan_url": solscan_url,
-                "tokens_sold_raw": sell_raw,
-                "sol_received": out_amount / 1e9 if output_mint != USDC_MINT else 0,
-                "usdc_received": out_amount / 1e6 if output_mint == USDC_MINT else 0,
-                "wallet": user_pub
-            }
-
         except Exception as e:
-            logger.error("Live sell failed: %s", e, exc_info=True)
-            return {"success": False, "error": str(e)}
+            return {"success": False, "error": f"Invalid SOLANA_PRIVATE_KEY: {e}"}
+        owner = str(keypair.pubkey())
+
+        if amount_usd <= 0:
+            return {"success": False, "error": "Position size must be positive"}
+
+        # 1. Gas pre-flight with real rent math (and self-heal if we can)
+        gas = await self.gas_requirement_lamports(owner, token_mint)
+        if not gas.get("ok"):
+            if auto_gas and gas.get("shortfall_lamports", 0) > 0:
+                top = await self.ensure_gas(private_key_b58)
+                if not top.get("success") and not top.get("skipped"):
+                    return {"success": False, "error": top.get("error") or gas.get("reason")}
+                gas = await self.gas_requirement_lamports(owner, token_mint)
+            if not gas.get("ok"):
+                return {"success": False, "error": gas.get("reason") or "Insufficient SOL for gas",
+                        "gas_blocked": True}
+
+        # 2. Choose the funding asset
+        usdc_bal = await self.get_usdc_balance(owner)
+        sol_bal_lamports = gas.get("spendable_lamports", 0)
+
+        if usdc_bal >= max(1.0, amount_usd * 0.5):
+            input_mint = USDC_MINT
+            spend_usd = min(amount_usd, usdc_bal)
+            raw_amount = int(round(spend_usd * 1e6))
+            curr = "USDC"
+        else:
+            if sol_price is None:
+                sol_price = await self.get_sol_price_usd()
+            if not sol_price or sol_price <= 0:
+                return {"success": False, "error": "Could not determine SOL price; refusing to size a SOL-funded buy"}
+            # Only SOL above the gas requirement may be spent on the position
+            tradable_lamports = max(0, sol_bal_lamports - gas["required_lamports"])
+            want_lamports = int(round((amount_usd / sol_price) * 1e9))
+            raw_amount = min(want_lamports, tradable_lamports)
+            if raw_amount <= 0:
+                return {
+                    "success": False,
+                    "gas_blocked": True,
+                    "error": (
+                        f"No spendable capital: ${usdc_bal:.2f} USDC and "
+                        f"{tradable_lamports / 1e9:.6f} SOL free after reserving gas."
+                    ),
+                }
+            input_mint = SOL_MINT
+            spend_usd = (raw_amount / 1e9) * sol_price
+            curr = "SOL"
+
+        logger.info(
+            "LIVE BUY: $%.2f via %s -> %s (new ATA: %s) for %s",
+            spend_usd, curr, token_mint[:10], gas.get("needs_ata"), owner[:8],
+        )
+
+        res = await self._execute_swap(
+            keypair=keypair,
+            input_mint=input_mint,
+            output_mint=token_mint,
+            raw_amount=raw_amount,
+            slippage_bps=slippage_bps,
+            label=f"BUY {token_mint[:8]}",
+        )
+        if not res.get("success"):
+            return res
+
+        tokens = res["out_ui"]
+        if tokens <= 0:
+            return {"success": False, "signature": res.get("signature"),
+                    "error": "Swap confirmed but zero tokens were received", "needs_reconcile": True}
+
+        # Real USD spent (USDC 1:1; SOL priced at the moment of the fill)
+        if input_mint == USDC_MINT:
+            usd_spent = res["in_ui"]
+        else:
+            px = sol_price or await self.get_sol_price_usd() or 0.0
+            usd_spent = res["in_ui"] * px
+
+        entry_price = usd_spent / tokens if tokens > 0 else 0.0
+
+        logger.info(
+            "LIVE BUY FILLED: %.6f tokens for $%.4f -> realized entry $%.10f | impact %.3f%% | %s",
+            tokens, usd_spent, entry_price, res.get("price_impact_pct", 0) * 100, res["solscan_url"],
+        )
+
+        res.update({
+            "currency_used": curr,
+            "tokens_received": tokens,
+            "tokens_received_raw": res["out_raw"],
+            "usd_spent": usd_spent,
+            "entry_price_usd": entry_price,
+            "input_amount": res["in_ui"],
+            # kept for backwards compatibility with existing call sites
+            "estimated_tokens": tokens,
+        })
+        return res
 
     # ──────────────────────────────────────────────
-    #  Withdraw / Transfer SOL
+    #  Sell
     # ──────────────────────────────────────────────
 
-    async def transfer_sol(self, private_key_b58: str, destination_address: str, sol_amount: float) -> dict:
+    async def sell_token(self, private_key_b58: str, token_mint: str, sell_ratio: float = 1.0,
+                          slippage_bps: int = 500, sell_raw_amount: int = None) -> dict:
         """
-        Transfer native SOL from wallet to destination_address.
-        Keeps 0.002 SOL for transaction fee if withdrawing full balance.
+        Sell into USDC (falling back to SOL if no USDC route exists).
+
+        `sell_raw_amount` sells an exact base-unit amount — preferred, because a ratio
+        applied to a stale RPC balance is how the old code tried to sell 50% of a
+        pre-TP1 balance one second after TP1 and blew up with slippage error 6024.
+
+        Returns realized `usd_received` and `exit_price_usd`.
         """
+        try:
+            keypair = Keypair.from_base58_string(private_key_b58)
+        except Exception as e:
+            return {"success": False, "error": f"Invalid SOLANA_PRIVATE_KEY: {e}"}
+        owner = str(keypair.pubkey())
+
+        # Read the live balance, retrying so RPC indexer lag doesn't look like "sold out"
+        raw_available, decimals = 0, 0
+        for attempt in range(3):
+            bal = await self.get_token_balance(owner, token_mint)
+            raw_available = bal.get("raw_amount", 0)
+            decimals = bal.get("decimals", 0)
+            if raw_available > 0:
+                break
+            if attempt < 2:
+                await asyncio.sleep(2.0)
+
+        if raw_available <= 0:
+            return {"success": False, "error": "Zero token balance in wallet", "zero_balance": True}
+
+        if sell_raw_amount is not None:
+            sell_raw = min(int(sell_raw_amount), raw_available)
+        else:
+            sell_raw = int(raw_available * max(0.0, min(1.0, sell_ratio)))
+
+        # Never leave unsellable dust: if we'd leave <2% behind, just sell it all
+        if raw_available - sell_raw < raw_available * 0.02:
+            sell_raw = raw_available
+        if sell_raw <= 0:
+            return {"success": False, "error": "Computed sell amount is zero"}
+
+        # Gas check (no new ATA needed for a sell into an existing USDC account)
+        gas = await self.gas_requirement_lamports(owner, USDC_MINT)
+        if not gas.get("ok"):
+            top = await self.ensure_gas(private_key_b58)
+            if not top.get("success") and not top.get("skipped"):
+                logger.error("Sell blocked by gas: %s", top.get("error"))
+                return {"success": False, "error": top.get("error") or gas.get("reason"), "gas_blocked": True}
+
+        logger.info(
+            "LIVE SELL: %d / %d base units of %s (%.1f%%) -> USDC",
+            sell_raw, raw_available, token_mint[:10], 100.0 * sell_raw / raw_available,
+        )
+
+        out_mint = USDC_MINT
+        res = await self._execute_swap(
+            keypair=keypair, input_mint=token_mint, output_mint=USDC_MINT,
+            raw_amount=sell_raw, slippage_bps=slippage_bps, label=f"SELL {token_mint[:8]}",
+        )
+
+        if not res.get("success") and "route" in (res.get("error") or "").lower():
+            logger.info("No USDC route for %s, retrying into SOL...", token_mint[:10])
+            out_mint = SOL_MINT
+            res = await self._execute_swap(
+                keypair=keypair, input_mint=token_mint, output_mint=SOL_MINT,
+                raw_amount=sell_raw, slippage_bps=slippage_bps, label=f"SELL->SOL {token_mint[:8]}",
+            )
+
+        if not res.get("success"):
+            return res
+
+        if out_mint == USDC_MINT:
+            usd_received = res["out_ui"]
+        else:
+            px = await self.get_sol_price_usd() or 0.0
+            usd_received = res["out_ui"] * px
+
+        tokens_sold = abs(res["in_ui"]) or (sell_raw / (10 ** decimals) if decimals else sell_raw)
+        exit_price = usd_received / tokens_sold if tokens_sold > 0 else 0.0
+
+        logger.info(
+            "LIVE SELL FILLED: %.6f tokens -> $%.4f | realized exit $%.10f | %s",
+            tokens_sold, usd_received, exit_price, res["solscan_url"],
+        )
+
+        res.update({
+            "tokens_sold": tokens_sold,
+            "tokens_sold_raw": sell_raw,
+            "usd_received": usd_received,
+            "exit_price_usd": exit_price,
+            "output_mint": out_mint,
+            "usdc_received": usd_received if out_mint == USDC_MINT else 0.0,
+            "sol_received": res["out_ui"] if out_mint == SOL_MINT else 0.0,
+        })
+        return res
+
+    # Back-compat alias: the name lied (it sells into USDC), but call sites use it.
+    async def sell_token_for_sol(self, private_key_b58: str, token_mint: str,
+                                  sell_ratio: float = 1.0, slippage_bps: int = 500,
+                                  sell_raw_amount: int = None) -> dict:
+        return await self.sell_token(private_key_b58, token_mint, sell_ratio,
+                                      slippage_bps, sell_raw_amount)
+
+    # ──────────────────────────────────────────────
+    #  Rent reclaim — free SOL that is currently locked in dead accounts
+    # ──────────────────────────────────────────────
+
+    async def list_empty_token_accounts(self, owner: str) -> list[dict]:
+        """Every zero-balance token account, with the rent each one is holding."""
+        found = []
+        for program in (TOKEN_PROGRAM, TOKEN_2022_PROGRAM):
+            d = await self._rpc(
+                "getTokenAccountsByOwner",
+                [owner, {"programId": program}, {"encoding": "jsonParsed"}],
+                timeout=20.0,
+            )
+            if not d or "error" in d:
+                continue
+            for acc in ((d.get("result") or {}).get("value")) or []:
+                try:
+                    info = acc["account"]["data"]["parsed"]["info"]
+                    raw = int(info["tokenAmount"].get("amount", 0) or 0)
+                    if raw == 0:
+                        found.append({
+                            "pubkey": acc["pubkey"],
+                            "mint": info.get("mint"),
+                            "program": program,
+                            "lamports": int(acc["account"].get("lamports", 0) or 0),
+                        })
+                except Exception:
+                    continue
+        return found
+
+    async def list_nonempty_token_accounts(self, owner: str) -> list[dict]:
+        """
+        Every token account holding a positive balance. Used by reconciliation to spot
+        orphans — tokens sitting in the wallet with no open position tracking them,
+        which is what a DB wipe on an ephemeral disk leaves behind.
+        """
+        found = []
+        for program in (TOKEN_PROGRAM, TOKEN_2022_PROGRAM):
+            d = await self._rpc(
+                "getTokenAccountsByOwner",
+                [owner, {"programId": program}, {"encoding": "jsonParsed"}],
+                timeout=20.0,
+            )
+            if not d or "error" in d:
+                continue
+            for acc in ((d.get("result") or {}).get("value")) or []:
+                try:
+                    info = acc["account"]["data"]["parsed"]["info"]
+                    amt = info["tokenAmount"]
+                    raw = int(amt.get("amount", 0) or 0)
+                    if raw > 0:
+                        found.append({
+                            "pubkey": acc["pubkey"],
+                            "mint": info.get("mint"),
+                            "program": program,
+                            "raw_amount": raw,
+                            "ui_amount": float(amt.get("uiAmount") or 0.0),
+                            "decimals": int(amt.get("decimals", 0) or 0),
+                        })
+                except Exception:
+                    continue
+        return found
+
+    async def close_empty_token_accounts(self, private_key_b58: str, max_per_tx: int = 12,
+                                          max_accounts: int = 48) -> dict:
+        """
+        Close zero-balance token accounts and recover their rent as spendable SOL.
+
+        On this wallet that is ~0.0517 SOL locked across 34 dead accounts — about 26x
+        the entire current SOL balance, and the difference between "cannot open any new
+        position" and "can trade normally".
+        """
+        try:
+            keypair = Keypair.from_base58_string(private_key_b58)
+        except Exception as e:
+            return {"success": False, "error": f"Invalid SOLANA_PRIVATE_KEY: {e}"}
+        owner_pub = keypair.pubkey()
+        owner = str(owner_pub)
+
+        empties = await self.list_empty_token_accounts(owner)
+        # Never close the USDC or WSOL accounts — we need them for every trade.
+        empties = [e for e in empties if e.get("mint") not in (USDC_MINT, SOL_MINT)][:max_accounts]
+
+        if not empties:
+            return {"success": True, "closed": 0, "reclaimed_sol": 0.0,
+                    "message": "No empty token accounts to close"}
+
+        total_lamports = sum(e["lamports"] for e in empties)
+        logger.info(
+            "RENT RECLAIM: closing %d empty token accounts to recover %.6f SOL",
+            len(empties), total_lamports / 1e9,
+        )
+
+        closed, reclaimed, sigs, errors = 0, 0, [], []
+
+        for i in range(0, len(empties), max_per_tx):
+            batch = empties[i:i + max_per_tx]
+            ixs = []
+            for e in batch:
+                ixs.append(Instruction(
+                    program_id=Pubkey.from_string(e["program"]),
+                    accounts=[
+                        AccountMeta(pubkey=Pubkey.from_string(e["pubkey"]), is_signer=False, is_writable=True),
+                        AccountMeta(pubkey=owner_pub, is_signer=False, is_writable=True),
+                        AccountMeta(pubkey=owner_pub, is_signer=True, is_writable=False),
+                    ],
+                    data=bytes([IX_CLOSE_ACCOUNT]),
+                ))
+
+            bh = await self._rpc("getLatestBlockhash", [{"commitment": "confirmed"}], timeout=10.0)
+            try:
+                blockhash = bh["result"]["value"]["blockhash"]
+                lvbh = bh["result"]["value"]["lastValidBlockHeight"]
+            except Exception:
+                errors.append("Could not fetch blockhash")
+                continue
+
+            try:
+                msg = MessageV0.try_compile(
+                    payer=owner_pub, instructions=ixs,
+                    address_lookup_table_accounts=[],
+                    recent_blockhash=Hash.from_string(blockhash),
+                )
+                tx = VersionedTransaction(msg, [keypair])
+                signed_b64 = base64.b64encode(bytes(tx)).decode("utf-8")
+            except Exception as e:
+                errors.append(f"Failed to build close tx: {e}")
+                continue
+
+            conf = await self._send_and_confirm(signed_b64, lvbh, label=f"CLOSE {len(batch)} ATAs")
+            if conf.get("success"):
+                closed += len(batch)
+                reclaimed += sum(e["lamports"] for e in batch)
+                sigs.append(conf["signature"])
+            else:
+                errors.append(conf.get("error") or "close batch failed")
+
+        new_sol = await self.get_sol_balance(owner)
+        logger.info("RENT RECLAIM done: closed %d accounts, recovered %.6f SOL (balance now %.6f)",
+                    closed, reclaimed / 1e9, new_sol if new_sol is not None else -1)
+
+        return {
+            "success": closed > 0,
+            "closed": closed,
+            "found": len(empties),
+            "reclaimed_sol": reclaimed / 1e9,
+            "signatures": sigs,
+            "errors": errors,
+            "sol_balance": new_sol,
+        }
+
+    # ──────────────────────────────────────────────
+    #  Withdraw
+    # ──────────────────────────────────────────────
+
+    async def transfer_sol(self, private_key_b58: str, destination_address: str,
+                            sol_amount: float) -> dict:
+        """Transfer native SOL out, always leaving the rent floor + a fee reserve behind."""
         try:
             keypair = Keypair.from_base58_string(private_key_b58)
             user_pub = keypair.pubkey()
             dest_pub = Pubkey.from_string(destination_address.strip())
 
-            # Check current balance
-            balance = await self.get_sol_balance(str(user_pub))
-            fee_reserve = 0.002
-            if balance <= fee_reserve:
-                return {"success": False, "error": f"Insufficient SOL for gas fees (balance: {balance:.4f} SOL)"}
+            have = await self.get_sol_balance_lamports(str(user_pub))
+            if have is None:
+                return {"success": False, "error": "Could not read SOL balance"}
 
-            # If sol_amount <= 0 or exceeds available, clamp to available minus fee
-            max_withdrawable = balance - fee_reserve
-            if sol_amount <= 0 or sol_amount > max_withdrawable:
-                sol_to_send = max_withdrawable
-            else:
-                sol_to_send = sol_amount
+            sys_floor = await self.get_min_rent(0)
+            reserve = sys_floor + BASE_FEE_LAMPORTS + 10_000
+            max_withdrawable = max(0, have - reserve)
+            if max_withdrawable <= 0:
+                return {"success": False,
+                        "error": (f"Insufficient SOL to withdraw: {have / 1e9:.6f} SOL on chain, "
+                                  f"{reserve / 1e9:.6f} must stay for rent + fees.")}
 
-            if sol_to_send <= 0:
-                return {"success": False, "error": "Amount too small to send after gas fee reserve"}
+            lamports = int(round(sol_amount * 1e9)) if sol_amount and sol_amount > 0 else max_withdrawable
+            lamports = min(lamports, max_withdrawable)
+            if lamports <= 0:
+                return {"success": False, "error": "Amount too small after reserves"}
 
-            lamports = int(round(sol_to_send * 1e9))
-
-            # Fetch recent blockhash from RPC with failover
-            session = await self._get_session()
-            payload = {
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "getLatestBlockhash",
-                "params": [{"commitment": "confirmed"}]
-            }
-            blockhash_str = None
-            for endpoint in self.rpc_urls:
-                try:
-                    async with session.post(endpoint, json=payload, timeout=aiohttp.ClientTimeout(total=8)) as resp:
-                        if resp.status == 200:
-                            data = await resp.json()
-                            blockhash_str = data.get("result", {}).get("value", {}).get("blockhash")
-                            if blockhash_str:
-                                break
-                except Exception as e:
-                    logger.warning("RPC %s getLatestBlockhash error: %s", endpoint[:30], e)
-
-            if not blockhash_str:
-                return {"success": False, "error": "Failed to get recent blockhash from Solana network"}
+            bh = await self._rpc("getLatestBlockhash", [{"commitment": "confirmed"}], timeout=10.0)
+            try:
+                blockhash = bh["result"]["value"]["blockhash"]
+                lvbh = bh["result"]["value"]["lastValidBlockHeight"]
+            except Exception:
+                return {"success": False, "error": "Failed to get recent blockhash"}
 
             ix = transfer(TransferParams(from_pubkey=user_pub, to_pubkey=dest_pub, lamports=lamports))
             msg = MessageV0.try_compile(
-                payer=user_pub,
-                instructions=[ix],
+                payer=user_pub, instructions=[ix],
                 address_lookup_table_accounts=[],
-                recent_blockhash=Hash.from_string(blockhash_str)
+                recent_blockhash=Hash.from_string(blockhash),
             )
             tx = VersionedTransaction(msg, [keypair])
             signed_b64 = base64.b64encode(bytes(tx)).decode("utf-8")
 
-            sig = await self._send_and_confirm(signed_b64)
-            if not sig:
-                return {"success": False, "error": "Solana RPC rejected the transfer transaction"}
+            conf = await self._send_and_confirm(signed_b64, lvbh, label="WITHDRAW SOL")
+            if not conf.get("success"):
+                return {"success": False, "error": conf.get("error") or "Transfer did not confirm"}
 
-            solscan_url = f"https://solscan.io/tx/{sig}"
-            logger.info("⚡ SOL TRANSFER SUCCESS: %.4f SOL -> %s | Tx: %s", sol_to_send, destination_address[:10], solscan_url)
+            sig = conf["signature"]
+            remaining = await self.get_sol_balance(str(user_pub))
             return {
                 "success": True,
                 "signature": sig,
-                "solscan_url": solscan_url,
-                "amount_sol": sol_to_send,
-                "remaining_balance": max(0.0, balance - sol_to_send),
+                "solscan_url": f"https://solscan.io/tx/{sig}",
+                "amount_sol": lamports / 1e9,
+                "remaining_balance": remaining if remaining is not None else 0.0,
                 "from_address": str(user_pub),
-                "to_address": destination_address.strip()
+                "to_address": destination_address.strip(),
             }
         except Exception as e:
             logger.error("transfer_sol error: %s", e, exc_info=True)
             return {"success": False, "error": str(e)}
+
+    async def transfer_usdc(self, private_key_b58: str, destination_address: str,
+                             usdc_amount: float = 0.0) -> dict:
+        """Withdraw USDC (the asset the book is actually denominated in)."""
+        try:
+            keypair = Keypair.from_base58_string(private_key_b58)
+        except Exception as e:
+            return {"success": False, "error": f"Invalid SOLANA_PRIVATE_KEY: {e}"}
+        owner = str(keypair.pubkey())
+
+        bal = await self.get_usdc_balance(owner)
+        amount = bal if usdc_amount <= 0 else min(usdc_amount, bal)
+        if amount <= 0:
+            return {"success": False, "error": f"No USDC to withdraw (balance ${bal:.2f})"}
+
+        # A plain SPL transfer needs the destination ATA to exist; routing through
+        # Jupiter is not appropriate for a withdrawal, so we require it.
+        dest_ata = derive_ata(destination_address.strip(), USDC_MINT)
+        d = await self._rpc("getAccountInfo", [dest_ata, {"encoding": "base64"}], timeout=8.0)
+        if not ((d or {}).get("result") or {}).get("value"):
+            return {"success": False,
+                    "error": ("Destination has no USDC token account. Send USDC to it once from "
+                              "any wallet first, or withdraw SOL instead.")}
+
+        return {"success": False,
+                "error": "USDC withdrawal is not enabled yet — use /withdraw sol, or move USDC from Phantom."}

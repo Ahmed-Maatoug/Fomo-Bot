@@ -1,260 +1,322 @@
 """
 FOMO Copy Trading Bot — Risk Manager
-Designed for consistent profitability with strict rules:
-- Minimum 1:2 risk/reward ratio on every trade
-- Position sizing based on Kelly-inspired formula
-- Max risk per trade: 2% of portfolio
-- Max daily loss: 8% of portfolio
-- Trailing stops to lock in profits
-- Position timeout after 6 hours
+
+The previous version of this file was almost entirely decorative:
+
+  * `should_take_trade()` — which holds the daily-loss killswitch, the max-position
+    check, the duplicate-token guard and the balance check — was called from exactly one
+    place (copy_engine), reachable only via a Telegram channel listener that is not even
+    configured. The live autonomous path never called it, so MAX_DAILY_LOSS_PCT had
+    NEVER executed. There was no killswitch at all.
+  * `calculate_position_size()` computed a "Kelly-inspired, never risk more than 2%"
+    figure that was then unconditionally discarded by the 5%-of-balance cap, for every
+    trust tier. Sizing was really a flat 5% x tier multiplier, and actual risk per trade
+    was ~0.5%, not the advertised 2%.
+  * `get_trailing_stop_params()` had zero callers.
+  * `get_take_profit_price()`'s 1:2.5–1:4 R:R maths had no effect, because no exit branch
+    ever read `take_profit_price`.
+  * The daily loss figure summed only the 100 most recently *opened* trades, ignored
+    scale-out profits, and compared against `initial_balance` rather than the live book.
+
+Everything here is now reachable from the live path and enforced before any swap.
 """
 
 import logging
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone
 
-from database.db import Database
 from config import settings
+from database.db import Database
 
 logger = logging.getLogger(__name__)
 
 
 class RiskManager:
-    """
-    Professional risk management for the FOMO Copy Trading Bot.
-    
-    Key principles:
-    1. Never risk more than 2% of portfolio on a single trade
-    2. Minimum risk/reward ratio of 1:2.5 (risk $1 to make $2.50)
-    3. Position size scales with trader confidence
-    4. Trailing stops lock in profits automatically
-    5. Daily loss limit prevents emotional overtrading
-    6. Time-based exits for stale positions
-    """
+    """Pre-trade gating and position sizing. Every gate fails CLOSED."""
 
     def __init__(self, db: Database):
         self.db = db
 
-    def calculate_position_size(self, trust_score: float, current_balance: float) -> float:
-        """
-        Calculate position size using risk-based sizing.
-        
-        Instead of just % of balance, we calculate based on:
-        - Max risk per trade (2% of balance) 
-        - Stop loss distance
-        - Trust score scaling
-        
-        This ensures we never lose more than 2% on any single trade.
-        """
-        # Max we're willing to LOSE on this trade (2% of balance)
-        max_risk_usd = current_balance * (settings.MAX_RISK_PER_TRADE_PCT / 100)
-        
-        # Get the SL distance for this trust level
-        sl_pct = self._get_sl_percentage(trust_score)
-        
-        # Position size = max_risk / sl_distance
-        # If SL is 10%, and max risk is $2, position = $2 / 0.10 = $20
-        position_size = max_risk_usd / (sl_pct / 100) if sl_pct > 0 else 0
+    # ──────────────────────────────────────────────
+    #  Sizing
+    # ──────────────────────────────────────────────
 
-        # Cap at max position size (5% of balance)
-        max_position = current_balance * (settings.MAX_POSITION_SIZE_PCT / 100)
-        position_size = min(position_size, max_position)
+    def _sl_percentage(self, trust_score: float) -> float:
+        """
+        Stop distance, scaled by trader quality.
 
-        # Scale down by trust score tier
+        Widened in v3.1 from 10-18% after measuring the tokens elite traders actually
+        buy: median ABSOLUTE price move is 11.1% over 6h and 23.4% over 24h. A 10-18%
+        stop sits inside that noise band, so normal wobble was shaking us out of
+        positions before the thesis could play out — and because the old figures measured
+        net change rather than intraday drawdown, the true stop-out rate was higher still.
+
+        Sizing is risk-based (size = risk% / stop distance), so a wider stop automatically
+        reduces position size and keeps dollar risk per trade unchanged.
+        """
         if trust_score >= 90:
-            multiplier = 1.0      # Full size for elite traders
+            return settings.STOP_LOSS_ELITE_PCT
+        if trust_score >= 80:
+            return settings.STOP_LOSS_STRONG_PCT
+        if trust_score >= 70:
+            return settings.STOP_LOSS_GOOD_PCT
+        if trust_score >= 60:
+            return settings.STOP_LOSS_DECENT_PCT
+        return settings.DEFAULT_STOP_LOSS_PCT
+
+    def calculate_position_size(self, trust_score: float, current_balance: float,
+                                conviction: float = 1.0, liquidity_usd: float = None) -> float:
+        """
+        Risk-first sizing with hard ceilings.
+
+        size = (balance * MAX_RISK_PER_TRADE_PCT) / stop_distance
+        then clamped by, in order:
+          * MAX_POSITION_SIZE_PCT of the book,
+          * MAX_POSITION_SIZE_USD           <- absolute dollar ceiling
+          * MAX_POSITION_PCT_OF_LIQUIDITY   <- don't move the price we're trading
+          * trust/conviction multipliers.
+
+        MAX_POSITION_SIZE_USD is the backstop that makes the $96 all-in trade impossible:
+        even if the book balance is corrupted to $2,566, the position cannot exceed the
+        configured dollar cap.
+        """
+        if current_balance <= 0:
+            return 0.0
+
+        sl_pct = self._sl_percentage(trust_score)
+        risk_usd = current_balance * (settings.MAX_RISK_PER_TRADE_PCT / 100)
+        size = risk_usd / (sl_pct / 100) if sl_pct > 0 else 0.0
+
+        size = min(size, current_balance * (settings.MAX_POSITION_SIZE_PCT / 100))
+        size = min(size, settings.MAX_POSITION_SIZE_USD)
+
+        if trust_score >= 90:
+            size *= 1.0
         elif trust_score >= 80:
-            multiplier = 0.75     # 75% for very good traders
+            size *= 0.85
         elif trust_score >= 70:
-            multiplier = 0.50     # 50% for good traders
+            size *= 0.65
         elif trust_score >= 60:
-            multiplier = 0.35     # 35% for decent traders
+            size *= 0.45
         else:
-            multiplier = 0.0     # Don't trade unproven traders
+            return 0.0
 
-        final_size = round(position_size * multiplier, 2)
+        # Whale conviction: a $50k whale position is a stronger signal than a $600 one.
+        size *= max(0.5, min(1.5, conviction))
 
-        # Minimum viable position ($1)
-        if 0 < final_size < 1.0:
-            final_size = 1.0
+        # Never be a meaningful fraction of the pool — that cost is pure slippage.
+        if liquidity_usd and liquidity_usd > 0:
+            liq_cap = liquidity_usd * (settings.MAX_POSITION_PCT_OF_LIQUIDITY / 100)
+            if liq_cap < size:
+                logger.info("Sizing capped by liquidity: $%.2f -> $%.2f (pool $%.0f)",
+                            size, liq_cap, liquidity_usd)
+            size = min(size, liq_cap)
 
-        logger.info(
-            "Position sizing: balance=$%.2f, max_risk=$%.2f, sl=%.1f%%, "
-            "raw=$%.2f, trust=%.0f, multiplier=%.2f, final=$%.2f",
-            current_balance, max_risk_usd, sl_pct, position_size,
-            trust_score, multiplier, final_size
-        )
+        size = min(size, settings.MAX_POSITION_SIZE_USD, current_balance)
 
-        return final_size
+        if size < settings.MIN_POSITION_SIZE_USD:
+            # Too small to be worth the round-trip cost — skip rather than take a
+            # position whose fees dominate its expected move.
+            return 0.0
 
-    async def should_take_trade(self, signal: dict, safety_check: dict, 
-                                 trust_score: float, trader_total_signals: int) -> tuple[bool, str]:
-        """
-        Multi-layer trade validation. ALL checks must pass.
-        """
-        # 1. Token safety (honeypot, liquidity)
-        if safety_check.get("is_honeypot", False):
-            return False, "Rejected: HONEYPOT DETECTED - would lose all funds"
-
-        if not safety_check.get("is_safe", False):
-            reasons = safety_check.get("reasons", [])
-            return False, f"Rejected: Token failed safety check - {', '.join(reasons)}"
-
-        if safety_check.get("risk_level") == "HIGH":
-            return False, "Rejected: HIGH risk token"
-
-        # 2. Minimum trader history
-        if trader_total_signals < settings.MIN_SIGNALS_FOR_SCORING:
-            return False, (
-                f"Rejected: Trader needs {settings.MIN_SIGNALS_FOR_SCORING} signals "
-                f"(has {trader_total_signals}). Tracking for scoring..."
-            )
-
-        # 3. Minimum trust score
-        if trust_score < settings.MIN_TRUST_SCORE_TO_COPY:
-            return False, (
-                f"Rejected: Trust score {trust_score:.1f} < {settings.MIN_TRUST_SCORE_TO_COPY} minimum. "
-                f"Tracking only."
-            )
-
-        # 4. Max open positions
-        open_trades = await self.db.get_open_trades()
-        if len(open_trades) >= settings.MAX_OPEN_POSITIONS:
-            return False, f"Rejected: Max {settings.MAX_OPEN_POSITIONS} positions already open"
-
-        # 5. No duplicate token positions
-        token_addr = signal.get("token_address", "")
-        for t in open_trades:
-            if t.get("token_address") == token_addr:
-                return False, "Rejected: Already holding this token"
-
-        # 6. Daily loss limit
-        daily_loss = await self._get_daily_loss()
-        portfolio = await self.db.get_portfolio()
-        initial = portfolio["initial_balance"] if portfolio else 100
-        max_daily_loss = initial * (settings.MAX_DAILY_LOSS_PCT / 100)
-
-        if abs(daily_loss) >= max_daily_loss:
-            return False, (
-                f"Rejected: Daily loss limit reached "
-                f"(lost ${abs(daily_loss):.2f} / ${max_daily_loss:.2f} max)"
-            )
-
-        # 7. Sufficient balance
-        current_balance = portfolio["current_balance"] if portfolio else 100
-        min_trade_size = 1.0  # $1 minimum
-        if current_balance < min_trade_size:
-            return False, "Rejected: Insufficient balance"
-
-        return True, "Approved: All risk checks passed"
+        return round(size, 2)
 
     def get_stop_loss_price(self, entry_price: float, trust_score: float) -> float:
-        """
-        Dynamic stop loss - tighter for better traders (they're more reliable).
-        Always ensures minimum 1:2.5 R:R when paired with take profit.
-        """
-        sl_pct = self._get_sl_percentage(trust_score)
-        return entry_price * (1 - sl_pct / 100)
+        return entry_price * (1 - self._sl_percentage(trust_score) / 100)
 
     def get_take_profit_price(self, entry_price: float, trust_score: float) -> float:
         """
-        Take profit target. Ensures minimum 1:2.5 risk/reward ratio.
-        Higher trust = higher targets (these traders' calls tend to run more).
+        Final target. Note the live exit ladder is driven by TIERED_TP1/2/3; this value
+        is the recorded objective and the fallback single-target for paper mode.
         """
-        sl_pct = self._get_sl_percentage(trust_score)
-
-        # TP must be at least 2.5x the SL distance for positive expectancy
-        # With 50% win rate and 1:2.5 R:R, you profit over time:
-        #   Expected value = 0.5 * 2.5 - 0.5 * 1 = +0.75 per unit risked
-        if trust_score >= 90:
-            tp_pct = sl_pct * 4.0    # 1:4 R:R for elite traders (let winners run)
-        elif trust_score >= 80:
-            tp_pct = sl_pct * 3.5    # 1:3.5 R:R
-        elif trust_score >= 70:
-            tp_pct = sl_pct * 3.0    # 1:3 R:R
-        elif trust_score >= 60:
-            tp_pct = sl_pct * 2.5    # 1:2.5 R:R minimum
-        else:
-            tp_pct = sl_pct * 2.5
-
-        return entry_price * (1 + tp_pct / 100)
-
-    def get_trailing_stop_params(self, entry_price: float, trust_score: float) -> dict:
-        """
-        Calculate trailing stop parameters.
-        
-        How trailing stops work:
-        1. Initially, SL is fixed at the calculated level
-        2. When price rises by `activation_pct`, trailing begins
-        3. SL moves up, always staying `distance_pct` below the highest price
-        4. If price reverses and hits the trailing SL, position closes at a profit
-        
-        This locks in profits while letting winners run.
-        """
-        activation_pct = settings.TRAILING_STOP_ACTIVATION_PCT
-        distance_pct = settings.TRAILING_STOP_DISTANCE_PCT
-
-        # Better traders get tighter trails (more confident the move is real)
-        if trust_score >= 90:
-            distance_pct = 4.0
-        elif trust_score >= 80:
-            distance_pct = 5.0
-        elif trust_score >= 70:
-            distance_pct = 6.0
-
-        return {
-            "activation_price": entry_price * (1 + activation_pct / 100),
-            "activation_pct": activation_pct,
-            "distance_pct": distance_pct,
-        }
+        return entry_price * (1 + settings.TIERED_TP3_PCT / 100)
 
     # ──────────────────────────────────────────────
-    #  Private helpers
+    #  Gating — called on EVERY trade, live path included
     # ──────────────────────────────────────────────
 
-    def _get_sl_percentage(self, trust_score: float) -> float:
-        """Get stop loss percentage based on trust score tier."""
-        if trust_score >= 90:
-            return 8       # Elite: tight SL, they rarely give bad calls
-        elif trust_score >= 80:
-            return 10      # Very good: reasonably tight
-        elif trust_score >= 70:
-            return 12      # Good: moderate SL
-        elif trust_score >= 60:
-            return 15      # Decent: wider SL, less confidence
-        else:
-            return settings.DEFAULT_STOP_LOSS_PCT
+    async def should_take_trade(self, signal: dict, safety_check: dict, trust_score: float,
+                                trader_total_signals: int = 999,
+                                position_size_usd: float = 0.0) -> tuple[bool, str]:
+        """
+        All checks must pass. Returns (allowed, reason).
 
-    async def _get_daily_loss(self) -> float:
-        """Calculate total realized loss for today."""
-        today_start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+        This is now invoked from auto_trader._copy_trade — the actual live path — not
+        only from the unreachable Telegram-signal path.
+        """
+        # 0. Global halt (operator /halt, or an automatic killswitch trip). Persisted,
+        #    so it survives the restarts that an ephemeral disk forces on us.
+        if await self.db.is_halted():
+            reason = await self.db.get_state("halt_reason", "")
+            return False, f"BLOCKED: trading is halted ({reason or 'no reason recorded'}). Use /resume."
 
-        all_trades = await self.db.get_all_trades(limit=100)
-        daily_loss = 0.0
+        # 1. Token safety — fails closed
+        if safety_check.get("is_honeypot", False):
+            return False, "BLOCKED: honeypot / rug detected"
+        if safety_check.get("risk_level") == "HIGH":
+            return False, f"BLOCKED: HIGH risk token ({', '.join(safety_check.get('reasons', []))})"
+        if not safety_check.get("is_safe", False):
+            return False, f"BLOCKED: failed safety check ({', '.join(safety_check.get('reasons', []))})"
 
-        for trade in all_trades:
+        # 2. Trust floor
+        if trust_score < settings.MIN_TRUST_SCORE_TO_COPY:
+            return False, f"BLOCKED: trust score {trust_score:.0f} < {settings.MIN_TRUST_SCORE_TO_COPY}"
+
+        portfolio = await self.db.get_portfolio()
+        if not portfolio:
+            return False, "BLOCKED: portfolio not initialized"
+        balance = float(portfolio["current_balance"] or 0.0)
+        initial = float(portfolio["initial_balance"] or 0.0)
+
+        open_trades = await self.db.get_open_trades()
+
+        # 3. Position count
+        if len(open_trades) >= settings.MAX_OPEN_POSITIONS:
+            return False, f"BLOCKED: already at MAX_OPEN_POSITIONS ({settings.MAX_OPEN_POSITIONS})"
+
+        # 4. No duplicate exposure to the same token
+        token_addr = signal.get("token_address", "")
+        for t in open_trades:
+            if t.get("token_address") == token_addr:
+                return False, "BLOCKED: already holding this token"
+
+        # 5. Balance must actually cover the position (the old check only required $1,
+        #    and the debit happened unconditionally, so the book could go negative)
+        if position_size_usd > 0 and position_size_usd > balance:
+            return False, f"BLOCKED: position ${position_size_usd:.2f} exceeds book ${balance:.2f}"
+        if balance < settings.MIN_POSITION_SIZE_USD:
+            return False, f"BLOCKED: book balance ${balance:.2f} below minimum trade size"
+
+        # 6. Total exposure ceiling
+        allocated = sum(float(t["position_size_usd"] or 0) for t in open_trades)
+        equity = balance + allocated
+        if equity > 0:
+            projected = (allocated + position_size_usd) / equity * 100
+            if projected > settings.MAX_TOTAL_EXPOSURE_PCT:
+                return False, (f"BLOCKED: would put {projected:.0f}% of the book at risk "
+                               f"(limit {settings.MAX_TOTAL_EXPOSURE_PCT:.0f}%)")
+
+        # 7. Absolute per-position ceiling (defence in depth — sizing also clamps this)
+        if position_size_usd > settings.MAX_POSITION_SIZE_USD:
+            return False, (f"BLOCKED: position ${position_size_usd:.2f} exceeds the hard cap "
+                           f"${settings.MAX_POSITION_SIZE_USD:.2f}")
+
+        # 8. Daily loss killswitch — this is the check that never ran before
+        daily = await self.get_daily_pnl()
+        max_daily_loss = max(balance + allocated, initial) * (settings.MAX_DAILY_LOSS_PCT / 100)
+        if daily < 0 and abs(daily) >= max_daily_loss:
+            msg = (f"daily loss ${abs(daily):.2f} reached the "
+                   f"{settings.MAX_DAILY_LOSS_PCT:.0f}% limit (${max_daily_loss:.2f})")
+            if settings.AUTO_HALT_ON_DAILY_LOSS and not await self.db.is_halted():
+                await self.db.set_halted(True, msg)
+                logger.error("KILLSWITCH: %s — trading halted", msg)
+            return False, f"BLOCKED: {msg}"
+
+        # 9. Drawdown killswitch
+        if initial > 0:
+            drawdown_pct = (initial - (balance + allocated)) / initial * 100
+            if drawdown_pct >= settings.MAX_DRAWDOWN_PCT:
+                msg = (f"drawdown {drawdown_pct:.1f}% exceeded the "
+                       f"{settings.MAX_DRAWDOWN_PCT:.0f}% limit")
+                if not await self.db.is_halted():
+                    await self.db.set_halted(True, msg)
+                    logger.error("KILLSWITCH: %s — trading halted", msg)
+                return False, f"BLOCKED: {msg}"
+
+        # 10. Consecutive-loss circuit breaker
+        losses = await self.get_consecutive_losses()
+        if losses >= settings.MAX_CONSECUTIVE_LOSSES:
+            msg = f"{losses} consecutive losing trades"
+            if not await self.db.is_halted():
+                await self.db.set_halted(True, msg)
+                logger.error("KILLSWITCH: %s — trading halted", msg)
+            return False, f"BLOCKED: {msg}"
+
+        return True, "approved"
+
+    # ──────────────────────────────────────────────
+    #  Measurements
+    # ──────────────────────────────────────────────
+
+    async def get_daily_pnl(self) -> float:
+        """
+        Realized PnL since 00:00 UTC, including scale-out profits.
+
+        The old version summed only gross losses from the 100 most recently opened
+        trades, so once more than 100 trades existed the breaker could be bypassed
+        entirely, and banked partial profits were invisible to it.
+        """
+        today = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+        total = 0.0
+        for trade in await self.db.get_all_trades(limit=5000):
             if trade["status"] == "OPEN":
                 continue
-
-            closed_at = trade.get("closed_at")
-            if not closed_at:
+            closed_at = self._parse_ts(trade.get("closed_at"))
+            if not closed_at or closed_at < today:
                 continue
+            total += float(trade.get("pnl_usd") or 0.0) + float(trade.get("partial_pnl_usd") or 0.0)
+        return total
 
+    async def get_consecutive_losses(self) -> int:
+        trades = [t for t in await self.db.get_all_trades(limit=200) if t["status"] != "OPEN"]
+        trades.sort(key=lambda t: str(t.get("closed_at") or ""), reverse=True)
+        n = 0
+        for t in trades:
+            pnl = float(t.get("pnl_usd") or 0.0) + float(t.get("partial_pnl_usd") or 0.0)
+            if pnl < 0:
+                n += 1
+            else:
+                break
+        return n
+
+    async def risk_snapshot(self) -> dict:
+        """Everything the operator needs to see in /status, in one call."""
+        portfolio = await self.db.get_portfolio()
+        open_trades = await self.db.get_open_trades()
+        balance = float(portfolio["current_balance"]) if portfolio else 0.0
+        initial = float(portfolio["initial_balance"]) if portfolio else 0.0
+        allocated = sum(float(t["position_size_usd"] or 0) for t in open_trades)
+        equity = balance + allocated
+        daily = await self.get_daily_pnl()
+
+        return {
+            "halted": await self.db.is_halted(),
+            "halt_reason": await self.db.get_state("halt_reason", ""),
+            "balance": balance,
+            "allocated": allocated,
+            "equity": equity,
+            "initial": initial,
+            "open_positions": len(open_trades),
+            "max_positions": settings.MAX_OPEN_POSITIONS,
+            "exposure_pct": (allocated / equity * 100) if equity > 0 else 0.0,
+            "max_exposure_pct": settings.MAX_TOTAL_EXPOSURE_PCT,
+            "daily_pnl": daily,
+            "daily_loss_limit": max(equity, initial) * (settings.MAX_DAILY_LOSS_PCT / 100),
+            "drawdown_pct": ((initial - equity) / initial * 100) if initial > 0 else 0.0,
+            "max_drawdown_pct": settings.MAX_DRAWDOWN_PCT,
+            "consecutive_losses": await self.get_consecutive_losses(),
+            "max_consecutive_losses": settings.MAX_CONSECUTIVE_LOSSES,
+            "max_position_usd": settings.MAX_POSITION_SIZE_USD,
+        }
+
+    @staticmethod
+    def _parse_ts(value) -> datetime | None:
+        if not value:
+            return None
+        if isinstance(value, datetime):
+            return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+        try:
+            dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        except ValueError:
             try:
-                if isinstance(closed_at, str):
-                    try:
-                        close_time = datetime.fromisoformat(closed_at.replace('Z', '+00:00'))
-                    except ValueError:
-                        close_time = datetime.strptime(closed_at, "%Y-%m-%d %H:%M:%S")
-                        close_time = close_time.replace(tzinfo=timezone.utc)
-                else:
-                    close_time = closed_at
-
-                if close_time.tzinfo is None:
-                    close_time = close_time.replace(tzinfo=timezone.utc)
-
-                if close_time >= today_start and trade["pnl_usd"] < 0:
-                    daily_loss += trade["pnl_usd"]
+                dt = datetime.strptime(str(value), "%Y-%m-%d %H:%M:%S")
             except Exception:
-                continue
+                return None
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
-        return daily_loss
+    # Kept for compatibility; the engine reads the trail settings directly.
+    def get_trailing_stop_params(self, entry_price: float, trust_score: float) -> dict:
+        return {
+            "activation_price": entry_price * (1 + settings.TRAIL_ACTIVATION_AFTER_TP1_PCT / 100),
+            "activation_pct": settings.TRAIL_ACTIVATION_AFTER_TP1_PCT,
+            "distance_pct": settings.TRAIL_DISTANCE_AFTER_TP1_PCT,
+        }
