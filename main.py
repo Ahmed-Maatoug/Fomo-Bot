@@ -538,6 +538,14 @@ async def trade_watchdog_loop(auto_trader: AutoTrader, bot: TelegramControlBot,
                 lines.append("<b>Buy funnel (every stage):</b>")
                 for stage, n in funnel.items():
                     lines.append(f"  {stage}: {n}")
+            ps = st.get("price_sources") or {}
+            if ps.get("both", 0) or ps.get("jupiter_only", 0) or ps.get("neither", 0):
+                lines.append("")
+                lines.append("<b>Price sources:</b>")
+                lines.append(f"  both agreed: {ps.get('both', 0)}  "
+                             f"jupiter only: {ps.get('jupiter_only', 0)}")
+                lines.append(f"  dexscreener only: {ps.get('dexscreener_only', 0)}  "
+                             f"neither: {ps.get('neither', 0)}")
             if top:
                 lines.append("")
                 lines.append("<b>Where the signals went:</b>")

@@ -1610,6 +1610,7 @@ class AutoTrader:
             "ws_connected": self._ws_connected,
             "ws_delivering_fresh": self._ws_delivering_fresh(),
             "funnel": dict(sorted(self._funnel.items())),
+            "price_sources": dict(getattr(self.market_data, "source_stats", {}) or {}),
             "ws_fresh_frames": self._ws_fresh_frames,
             "ws_stale_frames": self._ws_stale_frames,
             "last_skips": dict(self._skip_reasons),

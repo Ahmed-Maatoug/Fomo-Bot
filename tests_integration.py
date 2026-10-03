@@ -730,6 +730,66 @@ async def test_open_socket_is_not_proof_of_a_working_feed():
           f"{settings.WS_FRESH_GRACE_SECONDS}s < {settings.WS_FRESH_TIMEOUT_SECONDS}s")
 
 
+async def test_one_missing_source_must_not_block_every_entry():
+    """
+    THE REGRESSION THAT COST FOUR DEPLOYS.
+
+    The live funnel finally showed it: 20 signals reached the copy step, passed the
+    trader, freshness, chain and sizing gates, and all 20 died on "no_reliable_price".
+
+    require_consensus=True returned None whenever only ONE source could price a token,
+    so "the sources disagree" (bad data) and "only one source answered" (a rate-limited
+    upstream) were handled identically. On a shared host DexScreener rate-limits hard,
+    and that single conflation blocked 100% of entries while every other gate looked
+    healthy.
+
+    Jupiter alone is sufficient to OPEN: usdPrice comes back directly so the decimals
+    class of bug cannot occur, it carries real pool liquidity, and it is the venue we
+    execute through. DexScreener alone is not - that is the source whose bad-pair bug
+    produced a 16,000x error.
+    """
+    print("\n[18] A rate-limited second source must not block every entry")
+    from core.market_data import MarketData
+    md = MarketData()
+
+    J = {"price_usd": 1.0, "source": "jupiter", "decimals": 6, "liquidity_usd": 400_000.0}
+    D = {"price_usd": 1.02, "source": "dexscreener", "symbol": "T",
+         "liquidity_usd": 500_000.0}
+    D_1000X = dict(D, price_usd=0.001)
+
+    agreed = md._merge("MINT", J, D, require_consensus=True)
+    check("two agreeing sources still open a position",
+          agreed is not None and agreed["confidence"] == "high")
+
+    check("a 1000x disagreement is STILL refused",
+          md._merge("MINT", J, D_1000X, require_consensus=True) is None,
+          "the decimals-bug guard must survive this change")
+
+    jup_only = md._merge("MINT", J, None, require_consensus=True)
+    check("JUPITER ALONE can open a position", jup_only is not None,
+          "this is the case that blocked every live trade")
+    check("...and it carries real liquidity, so the safety gate can run",
+          jup_only and jup_only.get("liquidity_usd") == 400_000.0)
+    check("...marked medium confidence, not high",
+          jup_only and jup_only["confidence"] == "medium")
+
+    check("DEXSCREENER ALONE still cannot open a position",
+          md._merge("MINT", None, D, require_consensus=True) is None,
+          "the 16,000x bad-pair source is not trusted on its own")
+    monitor = md._merge("MINT", None, D, require_consensus=False)
+    check("...but it CAN still price an open position for stop-loss",
+          monitor is not None and monitor["price_usd"] > 0,
+          "refusing to price an open position means refusing to stop-loss it")
+
+    check("no source at all is still refused",
+          md._merge("MINT", None, None, require_consensus=True) is None)
+
+    check("source health is counted for diagnosis",
+          md.source_stats.get("jupiter_only", 0) > 0
+          and md.source_stats.get("dexscreener_only", 0) > 0,
+          str(md.source_stats))
+
+
 async def main():
     print("=" * 78)
     print("FOMO BOT — INTEGRATION TESTS (PAPER mode, throwaway DB, no network)")
@@ -745,7 +805,8 @@ async def main():
               test_phantom_detection_needs_a_real_read,
               test_scout_score_respects_sample_size,
               test_every_quality_tier_can_actually_trade,
-              test_open_socket_is_not_proof_of_a_working_feed):
+              test_open_socket_is_not_proof_of_a_working_feed,
+              test_one_missing_source_must_not_block_every_entry):
         try:
             await t()
         except Exception as e:

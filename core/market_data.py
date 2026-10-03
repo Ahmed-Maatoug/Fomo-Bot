@@ -72,6 +72,13 @@ class MarketData:
         self.session = None
         self._cache = {}        # mint -> (expires_at, payload)
         self._jup_unavailable_until = 0.0
+        # Which upstream is actually answering. This was invisible, and a silently
+        # rate-limited DexScreener (Render runs from a shared IP) blocked 100% of
+        # entries while every gate upstream looked healthy.
+        self.source_stats = {"jupiter_ok": 0, "jupiter_fail": 0,
+                             "dexscreener_ok": 0, "dexscreener_fail": 0,
+                             "both": 0, "jupiter_only": 0, "dexscreener_only": 0,
+                             "neither": 0}
 
     async def _get_session(self):
         if self.session is None or self.session.closed:
@@ -244,7 +251,9 @@ class MarketData:
                 cached = hit[1]
                 if cached is None:
                     return None
-                if not (require_consensus and cached.get("confidence") != "high"):
+                # A cached Jupiter-only read is still valid for an entry; gate on
+                # entry_ok rather than on confidence, which conflated the two.
+                if not (require_consensus and not cached.get("entry_ok")):
                     return cached
 
         is_solana = (chain or "").lower() == "solana"
@@ -268,6 +277,13 @@ class MarketData:
 
     def _merge(self, mint: str, jup: dict | None, dex: dict | None,
                require_consensus: bool) -> dict | None:
+        st = self.source_stats
+        st["jupiter_ok" if jup else "jupiter_fail"] += 1
+        st["dexscreener_ok" if dex else "dexscreener_fail"] += 1
+        st["both" if (jup and dex) else
+           "jupiter_only" if jup else
+           "dexscreener_only" if dex else "neither"] += 1
+
         if not jup and not dex:
             logger.info("PRICE: no source could price %s", mint[:12])
             return None
@@ -283,6 +299,7 @@ class MarketData:
                 merged["liquidity_usd"] = dex.get("liquidity_usd") or jup.get("liquidity_usd")
                 merged["decimals"] = jup.get("decimals")
                 merged["confidence"] = "high"
+                merged["entry_ok"] = True
                 merged["sources"] = ["jupiter", "dexscreener"]
                 merged["source_spread_pct"] = round(spread_pct, 3)
                 return merged
@@ -320,10 +337,17 @@ class MarketData:
             return out
 
         only = jup or dex
-        if require_consensus:
+        # "The sources disagree" and "only one source answered" are different conditions
+        # and used to be treated identically. On a shared host DexScreener rate-limits
+        # heavily, and refusing every single-source read blocked 100% of entries while
+        # every other gate looked healthy.
+        if require_consensus and not jup:
+            # DexScreener alone is not enough to BUY on: this is the source whose
+            # bad-pair bug produced a 16,000x error. It stays welcome as a second
+            # opinion and for monitoring, never as the sole basis for an entry.
             logger.info(
-                "PRICE: only %s could price %s — refusing to open a position on a single source",
-                only["source"], mint[:12],
+                "PRICE: only dexscreener could price %s — refusing to open on it alone",
+                mint[:12],
             )
             return None
 
@@ -334,6 +358,17 @@ class MarketData:
         out.setdefault("liquidity_usd", None)   # never fabricated
         out["confidence"] = "medium"
         out["sources"] = [only["source"]]
+        # Jupiter alone may open a position: usdPrice comes back directly so the
+        # decimals class of bug cannot occur, it reports real pool liquidity, and it is
+        # the venue we execute through — the entry we store is the realized on-chain
+        # fill, with SL/TP re-anchored to it, so a slightly stale quote cannot misplace
+        # the stop.
+        out["entry_ok"] = bool(jup)
+        if require_consensus:
+            logger.info(
+                "PRICE: dexscreener unavailable for %s — opening on Jupiter alone "
+                "(execution venue, medium confidence)", mint[:12],
+            )
         return out
 
     async def get_sol_price_usd(self) -> float | None:
