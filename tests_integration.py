@@ -790,6 +790,81 @@ async def test_one_missing_source_must_not_block_every_entry():
           str(md.source_stats))
 
 
+async def test_price_survives_a_throttled_jupiter_price_api():
+    """
+    The live counters showed Jupiter answering ZERO times out of seven on Render:
+
+        Price sources:
+          both agreed: 0   jupiter only: 0
+          dexscreener only: 1   neither: 6
+
+    Letting Jupiter open a position alone is useless when Jupiter never answers. The
+    price path tried a single host (lite-api, the one that rate-limits hardest from a
+    datacenter IP) while the SWAP path already tried two, so execution had a fallback
+    and pricing did not.
+
+    Last resort is a swap QUOTE - the price we would actually trade at, reached through
+    the swap hosts. If a quote cannot be had the trade could not execute anyway, so this
+    never claims a price we could not trade at.
+    """
+    print("\n[19] A throttled Jupiter price API must not stop us pricing a token")
+    from core.market_data import MarketData, JUP_PRICE_URLS
+
+    check("the price path has a second host", len(JUP_PRICE_URLS) >= 2,
+          str(JUP_PRICE_URLS))
+
+    md = MarketData()
+
+    class FakeTrader:
+        """Quotes 1 token per USDC, with a configurable price impact."""
+        def __init__(self, impact):
+            self.impact = impact
+        async def get_mint_decimals(self, mint):
+            return 6
+        async def _get_quote(self, inp, out, amount_raw, slippage):
+            return {"outAmount": str(amount_raw), "priceImpactPct": str(self.impact)}
+
+    # A deep pool: a $100 probe barely moves it.
+    md.solana_trader = FakeTrader(0.0002)
+    deep = await md._jupiter_quote_price("MINT_DEEP")
+    check("a quote prices the token when the price API is down", deep is not None)
+    check("...at the executable price", deep and abs(deep["price_usd"] - 1.0) < 1e-9,
+          f"{deep['price_usd'] if deep else '?'}")
+    check("...and it is trusted like Jupiter, because it IS Jupiter",
+          deep and deep["source"] == "jupiter")
+    check("...with depth measured from price impact",
+          deep and deep["liquidity_usd"] >= settings.MIN_LIQUIDITY_USD,
+          f"${deep['liquidity_usd']:,.0f}" if deep else "?")
+
+    # Zero impact means deeper than the probe can measure, NOT empty. Reading it the
+    # naive way blocked the deepest pools on the market while passing thinner ones.
+    md.solana_trader = FakeTrader(0.0)
+    deepest = await md._jupiter_quote_price("MINT_DEEPEST")
+    check("zero price impact reads as very deep, not as empty",
+          deepest and deepest["liquidity_usd"] >= settings.MIN_LIQUIDITY_USD,
+          f"${deepest['liquidity_usd']:,.0f}" if deepest else "BLOCKED")
+
+    # A thin pool must still be refused - this is the whole point of the gate.
+    md.solana_trader = FakeTrader(0.05)        # 5% impact on $100 -> ~$2k of depth
+    thin = await md._jupiter_quote_price("MINT_THIN")
+    check("a THIN pool is still refused by the liquidity gate",
+          thin and thin["liquidity_usd"] < settings.MIN_LIQUIDITY_USD,
+          f"${thin['liquidity_usd']:,.0f}" if thin else "?")
+
+    # No quote at all means no price: we never guess.
+    class DeadTrader:
+        async def get_mint_decimals(self, mint):
+            return 6
+        async def _get_quote(self, *a, **k):
+            return None
+    md.solana_trader = DeadTrader()
+    check("no quote means no price", await md._jupiter_quote_price("MINT_X") is None)
+
+    md.solana_trader = None
+    check("and with no trader wired in it degrades quietly",
+          await md._jupiter_quote_price("MINT_X") is None)
+
+
 async def main():
     print("=" * 78)
     print("FOMO BOT — INTEGRATION TESTS (PAPER mode, throwaway DB, no network)")
@@ -806,7 +881,8 @@ async def main():
               test_scout_score_respects_sample_size,
               test_every_quality_tier_can_actually_trade,
               test_open_socket_is_not_proof_of_a_working_feed,
-              test_one_missing_source_must_not_block_every_entry):
+              test_one_missing_source_must_not_block_every_entry,
+              test_price_survives_a_throttled_jupiter_price_api):
         try:
             await t()
         except Exception as e:

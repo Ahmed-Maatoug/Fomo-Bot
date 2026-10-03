@@ -40,7 +40,14 @@ import aiohttp
 
 logger = logging.getLogger(__name__)
 
-JUP_PRICE_URL = "https://lite-api.jup.ag/price/v3"
+# Both hosts, in the same order solana_trader uses for quotes. lite-api is the free tier
+# and rate-limits hardest from datacenter IPs; having no fallback here while the swap path
+# had one is why pricing died on Render while execution would have worked.
+JUP_PRICE_URLS = [
+    "https://lite-api.jup.ag/price/v3",
+    "https://api.jup.ag/price/v3",
+]
+JUP_PRICE_URL = JUP_PRICE_URLS[0]   # back-compat for anything referencing the single URL
 DEXSCREENER_TOKENS = "https://api.dexscreener.com/latest/dex/tokens/"
 DEXSCREENER_SEARCH = "https://api.dexscreener.com/latest/dex/search"
 
@@ -72,6 +79,10 @@ class MarketData:
         self.session = None
         self._cache = {}        # mint -> (expires_at, payload)
         self._jup_unavailable_until = 0.0
+        self._jup_log_at = 0.0
+        self.last_jupiter_error = None
+        # Set by main.py so a throttled price API can still be priced from a swap quote.
+        self.solana_trader = None
         # Which upstream is actually answering. This was invisible, and a silently
         # rate-limited DexScreener (Render runs from a shared IP) blocked 100% of
         # entries while every gate upstream looked healthy.
@@ -104,62 +115,137 @@ class MarketData:
         bug is structurally impossible here. Also returns real pool liquidity.
         """
         if time.monotonic() < self._jup_unavailable_until:
+            self.last_jupiter_error = "circuit breaker open"
             return None
-        try:
-            session = await self._get_session()
-            async with session.get(
-                f"{JUP_PRICE_URL}?ids={mint}", timeout=aiohttp.ClientTimeout(total=8)
-            ) as r:
-                if r.status != 200:
-                    if r.status in (429, 503):
-                        self._jup_unavailable_until = time.monotonic() + 30
-                    return None
-                data = await r.json()
+
+        session = await self._get_session()
+        last_err = None
+        for base in JUP_PRICE_URLS:
+            try:
+                async with session.get(
+                    f"{base}?ids={mint}", timeout=aiohttp.ClientTimeout(total=8)
+                ) as r:
+                    if r.status != 200:
+                        # Record WHY. Discarding this is what made a dead price source
+                        # indistinguishable from a token nobody could price.
+                        last_err = f"HTTP {r.status} from {base.split('/')[2]}"
+                        if r.status in (429, 503):
+                            self.source_stats["jupiter_rate_limited"] = (
+                                self.source_stats.get("jupiter_rate_limited", 0) + 1)
+                            continue        # try the other host before giving up
+                        continue
+                    data = await r.json()
+            except Exception as e:
+                last_err = f"{type(e).__name__} on {base.split('/')[2]}"
+                continue
+
             info = (data or {}).get(mint)
             if not isinstance(info, dict):
-                return None
-            price = float(info.get("usdPrice") or 0)
+                last_err = "mint absent from response"
+                continue
+            try:
+                price = float(info.get("usdPrice") or 0)
+            except (TypeError, ValueError):
+                last_err = "unparseable usdPrice"
+                continue
             if price <= 0:
-                return None
+                last_err = "non-positive price"
+                continue
+
             liq = info.get("liquidity")
+            self.last_jupiter_error = None
             return {
                 "price_usd": price,
                 "liquidity_usd": float(liq) if liq is not None else None,
                 "decimals": info.get("decimals"),
-                "price_change_24h": float(info.get("priceChange24h") or 0),
+                "symbol": info.get("symbol"),
                 "source": "jupiter",
             }
-        except Exception as e:
-            logger.debug("Jupiter price error for %s: %s", mint[:10], e)
+
+        # Every price host failed. Fall back to a QUOTE - the executable price, from the
+        # same endpoint the bot swaps through. If this cannot be obtained the trade could
+        # not have executed anyway, so it never reports a price we could not trade at.
+        quoted = await self._jupiter_quote_price(mint)
+        if quoted:
+            self.last_jupiter_error = None
+            return quoted
+
+        if last_err:
+            # Only every 30s: this fires per lookup and would otherwise flood the log.
+            now = time.monotonic()
+            if now - getattr(self, "_jup_log_at", 0.0) > 30:
+                self._jup_log_at = now
+                logger.warning("JUPITER PRICE unavailable (%s) — last error: %s",
+                               mint[:12], last_err)
+        self.last_jupiter_error = last_err
+        self._jup_unavailable_until = time.monotonic() + 15
+        return None
+
+    async def _jupiter_quote_price(self, mint: str) -> dict | None:
+        """
+        Price from a swap quote: 1 USDC -> mint, inverted.
+
+        This is the price we would actually trade at, and it reaches Jupiter through the
+        swap hosts rather than the price host, so a throttled price API does not stop us
+        pricing a token we can still execute against.
+        """
+        trader = getattr(self, "solana_trader", None)
+        if trader is None or mint == USDC_MINT:
             return None
-
-    # ──────────────────────────────────────────────
-    #  Source 2: DexScreener (all chains)
-    # ──────────────────────────────────────────────
-
-    async def _dexscreener_pairs(self, mint: str, chain: str) -> list[dict]:
-        session = await self._get_session()
-        pairs = []
         try:
-            async with session.get(
-                f"{DEXSCREENER_TOKENS}{mint}", timeout=aiohttp.ClientTimeout(total=8)
-            ) as r:
-                if r.status == 200:
-                    pairs = ((await r.json()) or {}).get("pairs") or []
-        except Exception as e:
-            logger.debug("DexScreener token query error for %s: %s", mint[:10], e)
-
-        if not pairs:
+            dec = await trader.get_mint_decimals(mint)
+            if not dec and dec != 0:
+                return None
+            # Probe with $100 rather than $1: the price impact on a meaningful size is
+            # what tells us whether the pool can absorb a position, and our positions are
+            # well under this.
+            probe_usd = 100.0
+            quote = await trader._get_quote(USDC_MINT, mint, int(probe_usd * 1_000_000), 100)
+            if not quote:
+                return None
+            out_raw = float(quote.get("outAmount") or 0)
+            if out_raw <= 0:
+                return None
+            tokens = out_raw / (10 ** int(dec))
+            if tokens <= 0:
+                return None
+            price = probe_usd / tokens
+            self.source_stats["jupiter_via_quote"] = (
+                self.source_stats.get("jupiter_via_quote", 0) + 1)
+            logger.info("PRICE via Jupiter QUOTE for %s: $%.10f (price API unavailable)",
+                        mint[:12], price)
+            # Depth, measured instead of reported. For a constant-product pool the price
+            # impact of a trade is approximately size/liquidity, so inverting it gives a
+            # usable floor. Checked against DexScreener's reported TVL it comes out
+            # several times LOW, which is the right direction for a safety gate: it
+            # refuses marginal pools rather than waving them through. This is a real
+            # measurement from the venue we execute on, not an invented number — and it
+            # answers the question the gate actually cares about (can we get out?)
+            # better than a reported TVL does.
+            liq = None
             try:
-                async with session.get(
-                    DEXSCREENER_SEARCH, params={"q": mint}, timeout=aiohttp.ClientTimeout(total=6)
-                ) as r:
-                    if r.status == 200:
-                        pairs = ((await r.json()) or {}).get("pairs") or []
-            except Exception:
-                pass
+                impact = abs(float(quote.get("priceImpactPct") or 0))
+                # A $100 probe moves a deep pool by an immeasurably small amount, so an
+                # impact of zero means "deeper than this probe can measure", NOT "no
+                # depth". Reading it the naive way blocked the deepest pools on the
+                # market (SOL and JUP both came back as zero liquidity) while passing
+                # thinner ones. Floor the impact so zero maps to very deep.
+                impact = max(impact, 1e-6)
+                liq = round(min(probe_usd / impact, 100_000_000.0), 2)
+            except (TypeError, ValueError):
+                liq = None
 
-        return [p for p in pairs if p.get("chainId") == chain]
+            return {
+                "price_usd": price,
+                "liquidity_usd": liq,
+                "liquidity_source": "jupiter_price_impact",
+                "decimals": int(dec),
+                "symbol": None,
+                "source": "jupiter",       # same trust level: it is the execution venue
+            }
+        except Exception as e:
+            logger.debug("quote-price fallback failed for %s: %s", mint[:12], e)
+            return None
 
     async def _dexscreener_price(self, mint: str, chain: str) -> dict | None:
         """

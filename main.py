@@ -790,6 +790,9 @@ async def main():
         risk_manager=risk_manager, paper_trader=engine,
     )
     auto_trader.solana_trader = solana_trader
+    # Lets market_data price a token from a swap quote when Jupiter's price API is
+    # throttled, which on Render it reliably is.
+    market_data.solana_trader = solana_trader
 
     # The trader scout is rebuilt from the feed's buffered history, because on a host
     # with no persistent disk the record is wiped on every restart.
