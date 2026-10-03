@@ -85,7 +85,11 @@ class AutoTrader:
         self._last_leaderboard_refresh = None
         self._notify_fn = None
         self._scan_offset = 0
-        self._skip_reasons = {}            # why candidates were rejected, for /status
+        self._skip_reasons = {}            # per-scan, reset each run_scan
+        # Cumulative since boot. The per-scan dict is wiped every 60s, which also wiped
+        # everything the websocket path recorded between scans — leaving no way to see
+        # why a bot that saw hundreds of alerts took no trades.
+        self._skip_totals = {}
         self._seen_alerts = {}             # alert id -> first-seen monotonic ts
         self._alert_cursor = None
         self._alert_cursor_ts = None
@@ -114,6 +118,7 @@ class AutoTrader:
 
     def _note_skip(self, reason: str):
         self._skip_reasons[reason] = self._skip_reasons.get(reason, 0) + 1
+        self._skip_totals[reason] = self._skip_totals.get(reason, 0) + 1
 
     # ──────────────────────────────────────────────
     #  Trader quality scoring
@@ -989,31 +994,41 @@ class AutoTrader:
             if kind != "buy" or not mint or mint in SKIP_MINTS:
                 return
             if mint in self._traded_tokens:
+                self._note_skip("ws:already traded this token")
                 return
             if settings.LIVE_SOLANA_ONLY and settings.TRADING_MODE == "LIVE" and chain != "solana":
+                self._note_skip(f"ws:chain {chain or 'unknown'}")
                 return
             if usd < settings.MIN_WHALE_COST_BASIS_USD:
+                self._note_skip("ws:whale size below floor")
                 return
 
             self._handle_sightings[handle] = self._handle_sightings.get(handle, 0) + 1
             trader = await self._trader_for(handle)
             if not trader:
+                self._note_skip("ws:trader unverified")
                 return
             if trader.get("unverified") and usd < settings.UNVERIFIED_MIN_WHALE_USD:
                 self._note_skip("unverified_below_conviction_floor")
                 return
 
+            self._note_skip("ws:VERIFIED trader reached")
             age = self._alert_age_seconds(alert) or 0.0
             if age > settings.MAX_SIGNAL_AGE_SECONDS:
+                self._note_skip(
+                    f"ws:too stale ({'replay' if alert.get('replay') else 'live'})")
                 return
 
             if await self.db.is_halted():
+                self._note_skip("ws:halted")
                 return
             open_trades = await self.db.get_open_trades()
             if len([t for t in open_trades if not t.get("needs_reconcile")]) \
                     >= settings.MAX_OPEN_POSITIONS:
+                self._note_skip("ws:at max open positions")
                 return
             if any(t["token_address"] == mint for t in open_trades):
+                self._note_skip("ws:already holding this token")
                 return
 
             logger.info("REAL-TIME BUY: @%s bought %s for $%.0f (%.0fs ago)",
@@ -1247,6 +1262,8 @@ class AutoTrader:
             "trades_seen": len(self._known_trades),
             "ws_connected": self._ws_connected,
             "last_skips": dict(self._skip_reasons),
+            "skip_totals": dict(sorted(self._skip_totals.items(),
+                                       key=lambda kv: -kv[1])[:14]),
             "api_key_set": bool(FOMO_API_KEY),
             "signal_source": "alerts" if settings.USE_ALERT_FEED else "trader_positions",
             "alerts_seen": len(self._seen_alerts),
