@@ -484,7 +484,8 @@ async def trade_watchdog_loop(auto_trader: AutoTrader, bot: TelegramControlBot,
                 copyable, copyable_n = [], 0
 
             skips = st.get("skip_totals") or {}
-            top = list(skips.items())[:6]
+            top = list(skips.items())[:12]      # 6 hid the answer twice running
+            funnel = st.get("funnel") or {}
 
             # Name the stage actually eating the flow, rather than leaving the
             # operator to interpret a histogram.
@@ -532,6 +533,11 @@ async def trade_watchdog_loop(auto_trader: AutoTrader, bot: TelegramControlBot,
             ]
             for t in copyable:
                 lines.append(f"  @{t['handle'][:18]} score {t['score']:.0f}")
+            if funnel:
+                lines.append("")
+                lines.append("<b>Buy funnel (every stage):</b>")
+                for stage, n in funnel.items():
+                    lines.append(f"  {stage}: {n}")
             if top:
                 lines.append("")
                 lines.append("<b>Where the signals went:</b>")

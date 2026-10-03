@@ -180,7 +180,12 @@ FOMO_API_KEY = os.getenv("FOMO_API_KEY", "")
 # achievable. The old per-trader /positions endpoint, by contrast, returned positions whose
 # median age was HOURS — of 1,391 sampled open positions, zero were under an hour old.
 # That is why the old bot was buying whale exit liquidity.
-MAX_SIGNAL_AGE_SECONDS = _f("MAX_SIGNAL_AGE_SECONDS", "900")      # 15 minutes
+# 30 minutes, not 15. Measured 2026-10-03 on the authenticated websocket: buy frames had
+# a MEDIAN age of 1,128s and only 17 of 42 were under 900s, because the free plan is
+# replay-heavy and most of what arrives is already past the old gate. Doubling it roughly
+# doubles usable supply. The risk of a staler entry is bounded by MAX_5M_SPIKE_PCT, which
+# still refuses anything that has already run.
+MAX_SIGNAL_AGE_SECONDS = _f("MAX_SIGNAL_AGE_SECONDS", "1800")     # 30 minutes
 
 # Signal source. The alerts feed is the only endpoint that reports FRESH entries.
 #
@@ -204,6 +209,13 @@ ALERT_POLL_INTERVAL_SECONDS = _f("ALERT_POLL_INTERVAL_SECONDS", "7200")
 # poll interval is derived from what is left of this, so a websocket outage
 # degrades to slower polling instead of burning the month in 1.4 days.
 DAILY_CREDIT_BUDGET = _i("DAILY_CREDIT_BUDGET", "8000")
+
+# A SEPARATE constraint from the credit budget, and one the bot used to ignore entirely:
+# the free plan rejects more than 20 requests/minute per key with HTTP 429. The scout
+# backfill's rapid paging consumed the whole minute and the leaderboard refresh behind it
+# came back empty, which is indistinguishable from "no trader qualifies". 18 leaves
+# headroom for the websocket's own reconnect traffic.
+FOMO_MAX_REQUESTS_PER_MIN = _i("FOMO_MAX_REQUESTS_PER_MIN", "18")
 # Prefer the websocket; only poll REST when the socket is down or on the interval above.
 PREFER_WEBSOCKET = _b("PREFER_WEBSOCKET", "true")
 
@@ -277,7 +289,12 @@ SCOUT_ENABLED = _b("SCOUT_ENABLED", "true")
 # The backfill now recovers ~22 hours (2,556 closes over 1,190 traders), so the bar can
 # be where it should be: 6 closes cuts the luck rate to ~12% and still qualifies ~52
 # traders — an order of magnitude more supply than before, at much better evidence.
-MIN_OBSERVED_SELLS = _i("MIN_OBSERVED_SELLS", "6")
+# 4, not 6. Six bought statistical comfort at the cost of supply (52 copyable traders vs
+# 77 on the same 22h of history) and the bot needs to actually trade. A thin record is not
+# a quality risk here because the score SCALES with sample size and the sizing tiers
+# follow the score: a 4-close trader lands just above the copy floor and draws the
+# smallest position, while full size still requires ~40 watched closes.
+MIN_OBSERVED_SELLS = _i("MIN_OBSERVED_SELLS", "4")
 # Score (same 0-100 scale as the leaderboard) a scouted trader must reach to be copied.
 MIN_SCOUT_SCORE = _f("MIN_SCOUT_SCORE", "60")
 # Ignore dust closes when scoring — they are noise, not evidence.

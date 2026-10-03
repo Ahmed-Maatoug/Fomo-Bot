@@ -90,6 +90,15 @@ class AutoTrader:
         self._ws_connected_at = 0.0        # monotonic time the socket came up
         self._ws_fresh_frames = 0
         self._ws_stale_frames = 0
+        # Skip counters only record where a signal DIED, so a stage that returns silently
+        # is invisible and a top-N display hides the rest. This counts every buy at every
+        # stage, which is the only way to see which gate is actually binding.
+        self._funnel = {}
+        # The free plan allows 20 requests/minute per key. Credits (a monthly budget) and
+        # this rate limit are separate constraints; only the former was being respected.
+        self._fomo_call_times = []
+        self._fomo_lock = asyncio.Lock()
+        self._rate_limited_until = 0.0
         self._last_leaderboard_refresh = None
         self._notify_fn = None
         self._scan_offset = 0
@@ -124,6 +133,43 @@ class AutoTrader:
     async def close(self):
         if self._session and not self._session.closed:
             await self._session.close()
+
+    async def _fomo_throttle(self) -> None:
+        """
+        Hold every FOMO REST call under the plan's requests-per-minute cap.
+
+        Without this the scout backfill's 15 rapid pages consumed the entire minute and
+        the leaderboard refresh behind it came back 429 — which presents as an empty
+        leaderboard, not as an error, so the bot silently loses every trader it is
+        allowed to copy.
+        """
+        async with self._fomo_lock:
+            while True:
+                now = time.monotonic()
+                if now < self._rate_limited_until:
+                    await asyncio.sleep(self._rate_limited_until - now)
+                    continue
+                cutoff = now - 60.0
+                self._fomo_call_times = [t for t in self._fomo_call_times if t > cutoff]
+                if len(self._fomo_call_times) < settings.FOMO_MAX_REQUESTS_PER_MIN:
+                    self._fomo_call_times.append(now)
+                    return
+                # Wait until the oldest call ages out of the window.
+                sleep_for = 60.0 - (now - self._fomo_call_times[0]) + 0.05
+                logger.debug("FOMO rate limit: holding %.1fs", sleep_for)
+                await asyncio.sleep(max(0.05, sleep_for))
+
+    def _note_rate_limited(self, retry_after: float = 60.0) -> None:
+        """Server said 429. Stop sending until the window clears."""
+        self._rate_limited_until = time.monotonic() + max(5.0, retry_after)
+        logger.warning(
+            "FOMO returned 429 (free tier: %d requests/min). Pausing REST calls for %.0fs — "
+            "a rate-limited leaderboard looks like an empty one.",
+            settings.FOMO_MAX_REQUESTS_PER_MIN, retry_after,
+        )
+
+    def _funnel_hit(self, stage: str):
+        self._funnel[stage] = self._funnel.get(stage, 0) + 1
 
     def _note_skip(self, reason: str):
         self._skip_reasons[reason] = self._skip_reasons.get(reason, 0) + 1
@@ -188,7 +234,11 @@ class AutoTrader:
         for window in LEADERBOARD_WINDOWS:
             try:
                 url = f"{FOMO_API}/v2/leaderboard/{window}"
+                await self._fomo_throttle()
                 async with session.get(url, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+                    if resp.status == 429:
+                        self._note_rate_limited()
+                        continue
                     if resp.status != 200:
                         logger.warning("Leaderboard %s: HTTP %d — %s", window, resp.status,
                                        (await resp.text())[:160])
@@ -680,8 +730,12 @@ class AutoTrader:
             if before:
                 params["before"] = before
             try:
+                await self._fomo_throttle()
                 async with session.get(f"{FOMO_API}/v2/alerts", params=params,
                                        timeout=aiohttp.ClientTimeout(total=20)) as resp:
+                    if resp.status == 429:
+                        self._note_rate_limited()
+                        break
                     if resp.status != 200:
                         logger.warning("Scout backfill: HTTP %d", resp.status)
                         break
@@ -718,7 +772,7 @@ class AutoTrader:
             before = data.get("oldestCursor")
             if not before or not data.get("hasMore"):
                 break
-            await asyncio.sleep(0.25)
+            # pacing is handled by _fomo_throttle, which knows the per-minute cap
 
         span_h = ((newest - oldest) / 1000 / 3600) if (oldest and newest) else 0.0
         rows = await self.db.get_scouted_traders(min_closes=settings.MIN_OBSERVED_SELLS,
@@ -1250,16 +1304,21 @@ class AutoTrader:
 
             if kind != "buy" or not mint or mint in SKIP_MINTS:
                 return
+
+            self._funnel_hit("1 buys seen")
             if mint in self._traded_tokens:
                 self._note_skip("ws:already traded this token")
                 return
             if settings.LIVE_SOLANA_ONLY and settings.TRADING_MODE == "LIVE" and chain != "solana":
                 self._note_skip(f"ws:chain {chain or 'unknown'}")
                 return
+
+            self._funnel_hit("2 on solana")
             if usd < settings.MIN_WHALE_COST_BASIS_USD:
                 self._note_skip("ws:whale size below floor")
                 return
 
+            self._funnel_hit("3 whale size ok")
             self._handle_sightings[handle] = self._handle_sightings.get(handle, 0) + 1
             trader = await self._trader_for(handle)
             if not trader:
@@ -1269,12 +1328,14 @@ class AutoTrader:
                 self._note_skip("unverified_below_conviction_floor")
                 return
 
-            self._note_skip("ws:VERIFIED trader reached")
+            self._funnel_hit("4 trader trusted")
             age = self._alert_age_seconds(alert) or 0.0
             if age > settings.MAX_SIGNAL_AGE_SECONDS:
                 self._note_skip(
                     f"ws:too stale ({'replay' if alert.get('replay') else 'live'})")
                 return
+
+            self._funnel_hit("5 fresh enough")
 
             if await self.db.is_halted():
                 self._note_skip("ws:halted")
@@ -1288,6 +1349,7 @@ class AutoTrader:
                 self._note_skip("ws:already holding this token")
                 return
 
+            self._funnel_hit("6 sent to copy")
             logger.info("REAL-TIME BUY: @%s bought %s for $%.0f (%.0fs ago)",
                         handle, alert.get("token") or mint[:10], usd, age)
 
@@ -1547,6 +1609,7 @@ class AutoTrader:
             "trades_seen": len(self._known_trades),
             "ws_connected": self._ws_connected,
             "ws_delivering_fresh": self._ws_delivering_fresh(),
+            "funnel": dict(sorted(self._funnel.items())),
             "ws_fresh_frames": self._ws_fresh_frames,
             "ws_stale_frames": self._ws_stale_frames,
             "last_skips": dict(self._skip_reasons),
