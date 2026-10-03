@@ -82,6 +82,14 @@ class AutoTrader:
         self._token_recent_buyers = {}
         self._scan_count = 0
         self._ws_connected = False
+        # An open socket is not a working signal source. The free plan can spend a
+        # connection replaying a ~7,000 event backlog whose frames are far older than
+        # MAX_SIGNAL_AGE_SECONDS, which looks identical to a healthy feed while being
+        # unactionable. Only a recently delivered, actually-fresh alert counts.
+        self._ws_last_fresh = 0.0          # monotonic time of the last actionable frame
+        self._ws_connected_at = 0.0        # monotonic time the socket came up
+        self._ws_fresh_frames = 0
+        self._ws_stale_frames = 0
         self._last_leaderboard_refresh = None
         self._notify_fn = None
         self._scan_offset = 0
@@ -428,6 +436,21 @@ class AutoTrader:
                 self._credits_spent, settings.DAILY_CREDIT_BUDGET, what,
             )
 
+    def _ws_delivering_fresh(self) -> bool:
+        """
+        Is the websocket actually a usable signal source right now?
+
+        True only while the socket is up AND it has delivered an alert fresh enough to
+        act on recently. A newly connected socket gets a grace period so we do not pay
+        for REST polls during the normal replay burst that follows a connect.
+        """
+        if not self._ws_connected:
+            return False
+        now = time.monotonic()
+        if now - self._ws_connected_at < settings.WS_FRESH_GRACE_SECONDS:
+            return True
+        return (now - self._ws_last_fresh) < settings.WS_FRESH_TIMEOUT_SECONDS
+
     async def _alert_poll_interval(self) -> float:
         """
         Seconds to wait before the next REST alert poll.
@@ -459,8 +482,11 @@ class AutoTrader:
         """
         now = time.monotonic()
         if not force:
-            # Websocket up: REST is only a safety net, poll rarely.
-            if (settings.PREFER_WEBSOCKET and self._ws_connected
+            # Websocket genuinely delivering actionable alerts: REST is only a safety
+            # net, poll rarely. This used to test _ws_connected, which an open socket
+            # replaying stale backlog satisfies — so the bot would sit for two hours
+            # between polls while discarding everything the socket handed it.
+            if (settings.PREFER_WEBSOCKET and self._ws_delivering_fresh()
                     and now - self._last_alert_poll < settings.ALERT_POLL_INTERVAL_SECONDS):
                 return []
             # Websocket down: poll as fast as the remaining credit budget sustains.
@@ -1121,6 +1147,7 @@ class AutoTrader:
                 async with session.ws_connect(FOMO_WS, headers=self._headers(),
                                               heartbeat=30) as ws:
                     self._ws_connected = True
+                    self._ws_connected_at = time.monotonic()
                     backoff = 10
                     logger.info("Connected to FOMO real-time alerts")
                     async for msg in ws:
@@ -1186,6 +1213,17 @@ class AutoTrader:
             chain = (alert.get("chain") or "solana").lower()
             usd = alert.get("usdValue")
             usd = float(usd) if usd is not None else 0.0
+
+            # Record whether this socket is delivering anything we could act on, before
+            # any filter runs. Judged on EVERY alert rather than only the ones that pass
+            # the trader gate: this measures the feed, not our appetite for it.
+            _age = self._alert_age_seconds(alert)
+            if _age is not None:
+                if _age <= settings.MAX_SIGNAL_AGE_SECONDS:
+                    self._ws_last_fresh = time.monotonic()
+                    self._ws_fresh_frames += 1
+                else:
+                    self._ws_stale_frames += 1
 
             # Mirror exits first and unconditionally, and score the trader on this
             # close whether or not we hold the token.
@@ -1487,6 +1525,9 @@ class AutoTrader:
             "tokens_traded": len(self._traded_tokens),
             "trades_seen": len(self._known_trades),
             "ws_connected": self._ws_connected,
+            "ws_delivering_fresh": self._ws_delivering_fresh(),
+            "ws_fresh_frames": self._ws_fresh_frames,
+            "ws_stale_frames": self._ws_stale_frames,
             "last_skips": dict(self._skip_reasons),
             "skip_totals": dict(sorted(self._skip_totals.items(),
                                        key=lambda kv: -kv[1])[:14]),

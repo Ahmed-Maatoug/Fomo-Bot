@@ -32,6 +32,7 @@ import asyncio
 import logging
 import os
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 
@@ -76,14 +77,68 @@ from database.db import Database  # noqa: E402
 
 def banner(live: bool) -> str:
     mode = "LIVE TRADING — REAL ON-CHAIN SWAPS" if live else "PAPER TRADING — SIMULATED"
+    # Render exposes the deployed commit; without it there is no way to tell from the
+    # logs whether a push actually reached the running instance.
+    commit = (os.getenv("RENDER_GIT_COMMIT") or os.getenv("GIT_COMMIT") or "unknown")[:8]
+    svc = os.getenv("RENDER_SERVICE_NAME") or "local"
     return f"""
 ===========================================================
     FOMO COPY TRADING BOT  v3.0
     Copy Elite Traders | Verified Settlement | Hard Risk Caps
 
     Mode: {mode}
+    Build: {commit}   Service: {svc}
 ===========================================================
 """
+
+
+def log_effective_config() -> None:
+    """
+    Print the settings that decide whether this bot can trade at all.
+
+    Every "it runs but never trades" episode so far came down to a value nobody could
+    see: LEADERBOARD_WINDOWS too narrow to recognise any trader in the feed, and
+    MAX_POSITION_SIZE_PCT low enough that the quality tiers which actually pass the gate
+    sized under MIN_POSITION_SIZE_USD and were dropped. Both looked healthy from outside.
+    """
+    logger.info("--- effective trading configuration ---")
+    logger.info(
+        "  signal sources : leaderboard windows=%s  scout=%s (min %d closes, score %.0f)",
+        ",".join(settings.LEADERBOARD_WINDOWS) or "NONE",
+        settings.SCOUT_ENABLED, settings.MIN_OBSERVED_SELLS, settings.MIN_SCOUT_SCORE,
+    )
+    logger.info(
+        "  sizing         : %.0f%% of book, $%.2f-$%.2f per position, %.0f%% risk, "
+        "max %d open",
+        settings.MAX_POSITION_SIZE_PCT, settings.MIN_POSITION_SIZE_USD,
+        settings.MAX_POSITION_SIZE_USD, settings.MAX_RISK_PER_TRADE_PCT,
+        settings.MAX_OPEN_POSITIONS,
+    )
+    logger.info(
+        "  gates          : chains=%s  max signal age=%.0fs  min liquidity=$%.0f  "
+        "price tolerance=%.0f%%",
+        settings.ALLOWED_CHAINS, settings.MAX_SIGNAL_AGE_SECONDS,
+        settings.MIN_LIQUIDITY_USD, settings.PRICE_CONSENSUS_TOLERANCE_PCT,
+    )
+
+    # The smallest position each quality tier can produce right now. A tier showing
+    # BLOCKED cannot trade at all, which is the failure that cost two deployments.
+    try:
+        from core.risk_manager import RiskManager as _RM
+        _rm = _RM(None)
+        tiers = []
+        for label, score in (("elite", 95), ("good", 85), ("ok", 75), ("scout", 66)):
+            v = _rm.calculate_position_size(trust_score=score, current_balance=100.0)
+            tiers.append(f"{label}={'$%.2f' % v if v else 'BLOCKED'}")
+        logger.info("  tier sizing on a $100 book: %s", "  ".join(tiers))
+        if any("BLOCKED" in t for t in tiers):
+            logger.warning(
+                "  *** a quality tier cannot be sized. Signals from traders in that "
+                "tier will be accepted and then dropped as size_zero. Raise "
+                "MAX_POSITION_SIZE_PCT or lower MIN_POSITION_SIZE_USD. ***"
+            )
+    except Exception as e:
+        logger.debug("tier sizing preview skipped: %s", e)
 
 
 # ──────────────────────────────────────────────
@@ -397,6 +452,111 @@ async def keepalive_loop(bot: TelegramControlBot):
         await sess.close()
 
 
+async def trade_watchdog_loop(auto_trader: AutoTrader, bot: TelegramControlBot,
+                             db: Database):
+    """
+    Tell the operator WHY the bot is not trading, without being asked.
+
+    Two deployments have now run for an hour taking no trades while looking
+    perfectly healthy from outside: the health endpoint answered, uptime climbed,
+    Telegram responded, alerts were counted. Diagnosing each one cost a day of round
+    trips for data only the running instance had. Every number needed to name the
+    blocked stage is already in memory, so the bot reports it itself.
+    """
+    first_delay = 20 * 60
+    repeat = 60 * 60
+    await asyncio.sleep(first_delay)
+    last_sent = 0.0
+
+    while True:
+        try:
+            # Any trade at all, open or closed, means there is nothing to explain.
+            if (await db.get_open_trades()) or (await db.get_all_trades(limit=5)):
+                await asyncio.sleep(repeat)
+                continue
+
+            st = auto_trader.get_stats()
+            try:
+                copyable = await auto_trader.copyable_traders(limit=5)
+            except Exception:
+                copyable = []
+
+            skips = st.get("skip_totals") or {}
+            top = list(skips.items())[:6]
+
+            # Name the stage actually eating the flow, rather than leaving the
+            # operator to interpret a histogram.
+            verdict = "Cause unclear - send this with the Render logs."
+            if not st.get("api_key_set"):
+                verdict = "FOMO_API_KEY is not set, so no signal can arrive at all."
+            elif st.get("alerts_seen", 0) == 0:
+                verdict = ("NO alerts have arrived. The feed is the problem, not the "
+                           "filters - check the websocket and FOMO_API_KEY.")
+            elif st.get("elite_traders", 0) == 0 and not copyable:
+                verdict = ("Leaderboard is EMPTY and the scout has nobody scored, so "
+                           "every signal looks untrusted. Check LEADERBOARD_WINDOWS "
+                           "is 24h,7d,30d,all.")
+            elif not copyable and st.get("elite_traders", 0) > 0:
+                verdict = ("Leaderboard is loaded but no trader in the feed clears the "
+                           "bar yet. This is supply, not a bug: expect roughly 1-3 "
+                           "copyable buys per hour.")
+            elif top:
+                worst = top[0][0]
+                if "stale" in worst:
+                    verdict = ("Signals arrive too late to act on - MAX_SIGNAL_AGE_"
+                               "SECONDS against the free plan feed delay.")
+                elif "unverified" in worst or "sighting" in worst:
+                    verdict = ("Most buys come from traders neither the leaderboard nor "
+                               "the scout has scored. The scout record grows as it "
+                               "watches more closes.")
+                elif "liquidity" in worst or "risk" in worst or "overextended" in worst:
+                    verdict = f"Market and safety gates are binding ({worst})."
+                elif "size" in worst:
+                    verdict = ("Positions compute to zero - MAX_POSITION_SIZE_PCT "
+                               "against MIN_POSITION_SIZE_USD at the current book.")
+                elif "chain" in worst:
+                    verdict = "Most flow is on chains this bot does not trade."
+
+            lines = [
+                "\U0001F50D <b>No trades yet - here is why</b>",
+                "",
+                f"<b>Diagnosis:</b> {verdict}",
+                "",
+                f"Feed: {('websocket LIVE' if st.get('ws_connected') else 'REST polling')}"
+                f" - {st.get('alerts_seen', 0)} alerts seen",
+                f"Leaderboard traders: {st.get('elite_traders', 0)}",
+                f"Scout: {st.get('scout_closes_observed', 0)} closes observed, "
+                f"{len(copyable)} copyable",
+            ]
+            for t in copyable:
+                lines.append(f"  @{t['handle'][:18]} score {t['score']:.0f}")
+            if top:
+                lines.append("")
+                lines.append("<b>Where the signals went:</b>")
+                for reason, n in top:
+                    lines.append(f"  {reason}: {n}")
+            lines.append("")
+            lines.append(f"FOMO credits today: {st.get('credits_today', '-')}")
+            lines.append("<i>/status for the full picture</i>")
+
+            now = time.monotonic()
+            if now - last_sent >= repeat:
+                last_sent = now
+                try:
+                    await bot.notify_admin("\n".join(lines))
+                except Exception as e:
+                    logger.error("Watchdog notify failed: %s", e)
+            logger.warning("WATCHDOG: still no trades. %s | skips=%s",
+                           verdict, dict(top))
+
+            await asyncio.sleep(repeat)
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            logger.error("Trade watchdog error: %s", e)
+            await asyncio.sleep(repeat)
+
+
 async def price_update_loop(trader_scorer: TraderScorer, market_data: MarketData):
     logger.info("Signal price tracker started (every 5 min)")
     while True:
@@ -536,6 +696,8 @@ async def main():
         logger.error("Refusing to start with %d fatal configuration problem(s).", len(fatal))
         return
 
+    log_effective_config()
+
     logger.info("Initializing database at %s ...", settings.DATABASE_PATH)
     db = Database()
     await db.init_db()
@@ -613,16 +775,14 @@ async def main():
     )
     auto_trader.solana_trader = solana_trader
 
-    # Rebuild the trader scout from the feed's buffered history. On a host with no
-    # persistent disk this record is wiped every restart, and without it the bot has no
-    # qualified traders to copy and trades nothing for hours.
-    try:
-        bf = await auto_trader.backfill_scout()
-        if bf.get("closes"):
-            logger.info("Trader scout seeded: %d closes over ~%.1fh, %d traders qualify",
-                        bf["closes"], bf.get("hours", 0), bf.get("qualified", 0))
-    except Exception as e:
-        logger.warning("Scout backfill skipped: %s", e)
+    # The trader scout is rebuilt from the feed's buffered history, because on a host
+    # with no persistent disk the record is wiped on every restart.
+    #
+    # It MUST NOT run here. It makes up to SCOUT_BACKFILL_PAGES sequential HTTP calls at
+    # a 20s timeout each, and the health server does not bind $PORT until much later in
+    # this function. Render fails a deploy that has not opened its port and restarts it,
+    # which yields a service that looks like it is running while never reaching its
+    # trading loops. Scheduled as a task below, after the port is listening.
 
     bot = TelegramControlBot(db, engine, trader_scorer)
     bot.market_data = market_data
@@ -739,6 +899,8 @@ async def main():
         asyncio.create_task(gas_keeper_loop(solana_trader, bot, db), name="gas_keeper"),
         asyncio.create_task(daily_recap_loop(bot), name="daily_recap"),
         asyncio.create_task(keepalive_loop(bot), name="keepalive"),
+        asyncio.create_task(trade_watchdog_loop(auto_trader, bot, db),
+                            name="trade_watchdog"),
     ]
 
     # Surface a crashed background task instead of letting it die silently.
@@ -752,6 +914,8 @@ async def main():
     for t in tasks:
         t.add_done_callback(_task_done)
 
+    # Bind $PORT before any slow work: Render reads an unopened port as a failed deploy
+    # and restarts the service, so anything that can take minutes happens after this.
     runner = None
     port = int(os.getenv("PORT", "0"))
     if port > 0:
@@ -759,6 +923,28 @@ async def main():
             runner = await start_health_server(port, db, market_data, auto_trader, risk_manager)
         except Exception as e:
             logger.error("Health server failed to bind port %d: %s", port, e)
+
+    async def _seed_scout():
+        """Rebuild the trader record in the background, never on the startup path."""
+        try:
+            bf = await auto_trader.backfill_scout()
+            if bf.get("closes"):
+                logger.info(
+                    "Trader scout seeded: %d closes over ~%.1fh, %d traders qualify",
+                    bf["closes"], bf.get("hours", 0), bf.get("qualified", 0),
+                )
+            elif not bf.get("skipped"):
+                logger.warning(
+                    "Trader scout seeded nothing. Until it has observed %d closes for a "
+                    "trader, only leaderboard traders can be copied.",
+                    settings.MIN_OBSERVED_SELLS,
+                )
+        except Exception as e:
+            logger.warning("Scout backfill failed: %s", e)
+
+    scout_task = asyncio.create_task(_seed_scout(), name="scout_backfill")
+    scout_task.add_done_callback(_task_done)
+    tasks.append(scout_task)
 
     logger.info("Starting Telegram bot + auto trader...")
 

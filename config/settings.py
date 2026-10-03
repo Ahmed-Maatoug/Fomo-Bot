@@ -207,6 +207,15 @@ DAILY_CREDIT_BUDGET = _i("DAILY_CREDIT_BUDGET", "8000")
 # Prefer the websocket; only poll REST when the socket is down or on the interval above.
 PREFER_WEBSOCKET = _b("PREFER_WEBSOCKET", "true")
 
+# An open websocket is not proof of a working signal source. The free plan reports
+# realtime=False and holds a buffer of ~7,000 events, and a connection can spend its time
+# replaying that backlog: every replayed frame measured was 1,900-2,700s old against a
+# 900s MAX_SIGNAL_AGE_SECONDS. The bot used to treat "socket open" as "feed healthy" and
+# so throttled REST polling to once every 2 hours while discarding everything the socket
+# delivered. These two bound how long a socket is believed without evidence.
+WS_FRESH_GRACE_SECONDS = _f("WS_FRESH_GRACE_SECONDS", "120")    # trust right after connect
+WS_FRESH_TIMEOUT_SECONDS = _f("WS_FRESH_TIMEOUT_SECONDS", "600")  # then require proof
+
 # Which leaderboard windows to fetch, and how often. Each window is a separate 250-credit
 # call, so 2 windows every 12h ≈ 1,000 credits/day.
 LEADERBOARD_WINDOWS = [

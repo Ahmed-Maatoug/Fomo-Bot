@@ -681,6 +681,55 @@ async def test_every_quality_tier_can_actually_trade():
           f"{heat:.0f}% if every open position stopped out at once")
 
 
+async def test_open_socket_is_not_proof_of_a_working_feed():
+    """
+    REGRESSION, measured on the live FOMO feed 2026-10-03.
+
+    The free plan reports realtime=False and holds a ~7,000 event buffer. A connection
+    can spend its time replaying that backlog: of 42 buy frames observed, 40 were
+    replay=True with a median age of 1,128s against MAX_SIGNAL_AGE_SECONDS=900.
+
+    The bot treated "socket open" as "feed healthy", which throttled the REST safety net
+    to one poll every 2 hours while every frame the socket delivered was discarded as
+    stale. REST does return fresh data (freshest observed: 3s), so the fallback has to
+    key off whether actionable alerts are actually arriving.
+    """
+    print("\n[17] A websocket replaying stale backlog must not suppress REST polling")
+    from core.auto_trader import AutoTrader
+    import time as _t
+
+    at = AutoTrader(db=None, market_data=None, token_checker=None,
+                    risk_manager=None, paper_trader=None)
+
+    check("a closed socket is never a working feed", not at._ws_delivering_fresh())
+
+    # Just connected: trusted without proof, so the normal post-connect replay burst
+    # does not trigger paid REST polls.
+    at._ws_connected = True
+    at._ws_connected_at = _t.monotonic()
+    at._ws_last_fresh = 0.0
+    check("a just-connected socket gets a grace period", at._ws_delivering_fresh())
+
+    # Grace expired with nothing actionable delivered: this is the stale-replay case.
+    at._ws_connected_at = _t.monotonic() - (settings.WS_FRESH_GRACE_SECONDS + 60)
+    check("a socket delivering only STALE frames is not a working feed",
+          not at._ws_delivering_fresh(),
+          "REST polling must take over")
+
+    # One genuinely fresh alert is the proof that matters.
+    at._ws_last_fresh = _t.monotonic()
+    check("one actionable alert makes it a working feed again",
+          at._ws_delivering_fresh())
+
+    # And that proof expires.
+    at._ws_last_fresh = _t.monotonic() - (settings.WS_FRESH_TIMEOUT_SECONDS + 60)
+    check("stale proof expires", not at._ws_delivering_fresh())
+
+    check("the grace period is shorter than the proof timeout",
+          settings.WS_FRESH_GRACE_SECONDS < settings.WS_FRESH_TIMEOUT_SECONDS,
+          f"{settings.WS_FRESH_GRACE_SECONDS}s < {settings.WS_FRESH_TIMEOUT_SECONDS}s")
+
+
 async def main():
     print("=" * 78)
     print("FOMO BOT — INTEGRATION TESTS (PAPER mode, throwaway DB, no network)")
@@ -695,7 +744,8 @@ async def main():
               test_rpc_outage_cannot_zero_the_book,
               test_phantom_detection_needs_a_real_read,
               test_scout_score_respects_sample_size,
-              test_every_quality_tier_can_actually_trade):
+              test_every_quality_tier_can_actually_trade,
+              test_open_socket_is_not_proof_of_a_working_feed):
         try:
             await t()
         except Exception as e:
