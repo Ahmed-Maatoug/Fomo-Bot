@@ -88,11 +88,26 @@ MAX_TOTAL_EXPOSURE_PCT = _f("MAX_TOTAL_EXPOSURE_PCT", "60")
 # Stop distances by trader quality. Widened in v3.1 — see RiskManager._sl_percentage.
 # Median absolute move on these tokens is 11.1% (6h) / 23.4% (24h), so a 10-18% stop was
 # inside the noise. Risk-based sizing keeps dollar risk per trade constant.
-STOP_LOSS_ELITE_PCT = _f("STOP_LOSS_ELITE_PCT", "20")    # score >= 90
-STOP_LOSS_STRONG_PCT = _f("STOP_LOSS_STRONG_PCT", "23")  # score >= 80
-STOP_LOSS_GOOD_PCT = _f("STOP_LOSS_GOOD_PCT", "26")      # score >= 70
-STOP_LOSS_DECENT_PCT = _f("STOP_LOSS_DECENT_PCT", "30")  # score >= 60
-DEFAULT_STOP_LOSS_PCT = _f("DEFAULT_STOP_LOSS_PCT", "25")
+# Stop distances, scaled by trader quality. Tightened 2026-10-03 from 20-30%.
+#
+# Measured on the 28 tokens the copied traders actually bought, absolute price move:
+#     5 minutes   median  2.3%   p75   6.9%
+#     1 hour      median 11.0%   p75  26.0%
+#     6 hours     median 22.8%   p75  58.9%
+#
+# 15% is the tightest band that still clears the median hourly move. A 10% stop was
+# considered and rejected on this data: it sits BELOW the median, and 12 of 22 tokens
+# travelled that far within an hour on ordinary noise, so it would eject most positions
+# before the trade could work.
+#
+# Sizing is risk-first (size = risk / stop distance), so a tighter stop produces a LARGER
+# position and dollar risk per trade is unchanged at MAX_RISK_PER_TRADE_PCT of the book.
+# What a tighter stop buys is a smaller loss per stop-out; what it costs is more of them.
+STOP_LOSS_ELITE_PCT = _f("STOP_LOSS_ELITE_PCT", "15")    # score >= 90
+STOP_LOSS_STRONG_PCT = _f("STOP_LOSS_STRONG_PCT", "17")  # score >= 80
+STOP_LOSS_GOOD_PCT = _f("STOP_LOSS_GOOD_PCT", "20")      # score >= 70
+STOP_LOSS_DECENT_PCT = _f("STOP_LOSS_DECENT_PCT", "22")  # score >= 60
+DEFAULT_STOP_LOSS_PCT = _f("DEFAULT_STOP_LOSS_PCT", "18")
 DEFAULT_TAKE_PROFIT_PCT = _f("DEFAULT_TAKE_PROFIT_PCT", "30")
 
 TIERED_TP1_PCT = _f("TIERED_TP1_PCT", "20.0")

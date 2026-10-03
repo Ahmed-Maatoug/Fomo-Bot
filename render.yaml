@@ -127,16 +127,6 @@ services:
         value: "12"
       - key: TRAIL_DISTANCE_AFTER_TP2_PCT
         value: "25"
-      - key: DEFAULT_STOP_LOSS_PCT
-        value: "25"
-      - key: STOP_LOSS_ELITE_PCT
-        value: "20"
-      - key: STOP_LOSS_STRONG_PCT
-        value: "23"
-      - key: STOP_LOSS_GOOD_PCT
-        value: "26"
-      - key: STOP_LOSS_DECENT_PCT
-        value: "30"
       - key: POSITION_TIMEOUT_HOURS
         value: "48"
 
