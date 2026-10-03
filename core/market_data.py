@@ -52,7 +52,16 @@ USDT_MINT = "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB"
 TRUSTED_QUOTES = {"SOL", "WSOL", "USDC", "USDT", "WETH", "ETH", "WBNB", "BNB"}
 
 # Two sources must agree within this fraction before we will open a position.
-CONSENSUS_TOLERANCE_PCT = float(os.getenv("PRICE_CONSENSUS_TOLERANCE_PCT", "12.0"))
+# Single source of truth. This previously read the environment directly with its own
+# default, so changes to config/settings.py silently had no effect on the running bot.
+from config import settings as _settings  # noqa: E402
+
+CONSENSUS_TOLERANCE_PCT = _settings.PRICE_CONSENSUS_TOLERANCE_PCT
+
+# A disagreement beyond this is not volatility — it is the signature of the decimals
+# (1000x) and bad-pair (16,000x) bugs this check exists to catch. Below it we still
+# produce a usable, conservative price so an open position keeps its stop loss.
+UNUSABLE_SPREAD_PCT = float(os.getenv("PRICE_UNUSABLE_SPREAD_PCT", "100.0"))
 
 PRICE_CACHE_TTL = 3.0       # seconds — the SL/TP loop runs every 5s
 PRICE_CACHE_MAX = 2000
@@ -285,10 +294,24 @@ class MarketData:
             )
             if require_consensus:
                 return None
-            # For monitoring: trust Jupiter (no decimals math, on-chain derived) but
-            # mark it low-confidence so risk logic can refuse to act on it.
+
+            if spread_pct >= UNUSABLE_SPREAD_PCT:
+                # Order-of-magnitude disagreement: this is the decimals / bad-pair bug
+                # signature, not volatility. No usable price.
+                logger.error(
+                    "PRICE UNUSABLE for %s: sources %.0f%% apart — treating as a data "
+                    "fault, not a price", mint[:12], spread_pct,
+                )
+                return None
+
+            # Monitoring an OPEN position: return the CONSERVATIVE (lower) price so the
+            # stop loss still evaluates. Refusing to price a live position leaves it with
+            # no stop at all, which is far more dangerous than a slightly early stop.
             out = dict(jup)
+            out["price_usd"] = min(a, b)
+            out["price_optimistic"] = max(a, b)
             out.setdefault("symbol", dex.get("symbol", "TOKEN"))
+            out["liquidity_usd"] = dex.get("liquidity_usd") or jup.get("liquidity_usd")
             out["price_change_5m"] = dex.get("price_change_5m", 0.0)
             out["price_change_1h"] = dex.get("price_change_1h", 0.0)
             out["confidence"] = "low"

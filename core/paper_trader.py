@@ -325,14 +325,18 @@ class TradeEngine:
         current_price = float(price_data["price_usd"])
         confidence = price_data.get("confidence", "medium")
 
-        # Never trigger an exit on a price our two sources disagree about — that is
-        # precisely how the old decimals bug dumped healthy positions instantly.
-        if confidence == "low":
+        # A disagreement used to skip this position entirely, leaving it with NO stop
+        # loss for as long as the sources differed — observed live at 4 minutes on a fast
+        # mover. market_data now hands back the CONSERVATIVE (lower) price in that case,
+        # so protective actions still run; only profit-taking waits for agreement, since
+        # banking a tier on an uncertain high print is the error that actually costs money.
+        protective_only = confidence == "low"
+        if protective_only:
             logger.warning(
-                "Price for %s is low-confidence (sources %.1f%% apart) — not acting this pass",
+                "Price for %s is low-confidence (sources %.1f%% apart) — using the "
+                "conservative price for stop-loss only, no profit-taking this pass",
                 symbol, price_data.get("source_spread_pct", 0) or 0,
             )
-            return None
 
         position_size = float(trade.get("position_size_usd") or 0.0)
         tokens_raw = int(trade.get("tokens_held_raw") or 0)
@@ -375,6 +379,10 @@ class TradeEngine:
         # float error makes (1.20-1.00)/1.00*100 evaluate to 19.999999999999996 and the
         # tier silently waits for the next tick.
         EPS = 1e-9
+
+        if protective_only:
+            # Stop loss and trail have already been evaluated above; skip the ladder.
+            return await self._maybe_timeout(trade, now, current_price)
 
         tp1_hit = stage < 1 and price_change_pct >= settings.TIERED_TP1_PCT - EPS
         if tp1_hit:

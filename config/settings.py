@@ -66,7 +66,10 @@ PAPER_TRADING_BALANCE = _f("PAPER_TRADING_BALANCE", "100")
 # sizing is a percentage of that number.
 SEED_BALANCE_FROM_CHAIN = _b("SEED_BALANCE_FROM_CHAIN", "true")
 
-MAX_POSITION_SIZE_PCT = _f("MAX_POSITION_SIZE_PCT", "5")
+# 5% truncated every position below its risk-implied size (so real risk per trade was
+# ~1%, not 2%) and pushed the lower quality tiers under MIN_POSITION_SIZE_USD, which
+# locked the trader-scout path out entirely after its first trade. Measured 2026-10-03.
+MAX_POSITION_SIZE_PCT = _f("MAX_POSITION_SIZE_PCT", "10")
 MAX_RISK_PER_TRADE_PCT = _f("MAX_RISK_PER_TRADE_PCT", "2")
 MAX_OPEN_POSITIONS = _i("MAX_OPEN_POSITIONS", "5")
 
@@ -157,7 +160,15 @@ MAX_5M_SPIKE_PCT = _f("MAX_5M_SPIKE_PCT", "45.0")
 # Reject if our position would be a large share of pool liquidity (we'd move the price).
 MAX_POSITION_PCT_OF_LIQUIDITY = _f("MAX_POSITION_PCT_OF_LIQUIDITY", "0.5")
 REQUIRE_PRICE_CONSENSUS = _b("REQUIRE_PRICE_CONSENSUS", "true")
-PRICE_CONSENSUS_TOLERANCE_PCT = _f("PRICE_CONSENSUS_TOLERANCE_PCT", "12.0")
+# A Token-2022 transfer fee we would actually pay on the way out. 500 bps = 5%.
+MAX_TRANSFER_FEE_BPS = _f("MAX_TRANSFER_FEE_BPS", "500")
+# Two sources must agree within this before we will open a position. This exists to
+# catch the two historical price bugs, which were off by 1000x and 16,000x — NOT to
+# arbitrate 12% noise. Jupiter and DexScreener legitimately differ by 10-15% on a
+# volatile memecoin because they sample different pools at different moments, and a 12%
+# tolerance was rejecting good signals (observed: MINI at 12.2% apart). 20% still catches
+# anything wrong by an order of magnitude.
+PRICE_CONSENSUS_TOLERANCE_PCT = _f("PRICE_CONSENSUS_TOLERANCE_PCT", "20.0")
 
 # ──────────────────────────────────────────────
 #  Copy-trade sourcing
@@ -229,6 +240,27 @@ UNVERIFIED_MIN_WHALE_USD = _f("UNVERIFIED_MIN_WHALE_USD", "5000")
 # Resolving a handle costs 2,500 credits and is cached forever, so spend the daily budget
 # on traders who actually keep producing signals rather than the first stranger seen.
 RESOLVE_AFTER_SIGHTINGS = _i("RESOLVE_AFTER_SIGHTINGS", "3")
+
+# ── TRADER SCOUT ──────────────────────────────────────────────────────────
+# Every sell alert carries a signed realizedPnlUsd, so the bot can watch traders close
+# positions and build its own measured track record for FREE. A trader qualifies once we
+# have personally observed enough closed trades to judge them — which is a stronger
+# filter than leaderboard membership, because it is our measurement of their realized
+# results rather than a ranking snapshot.
+#
+# Measured: the live feed carries ~130 sell alerts/hour, so traders accumulate
+# observations within hours rather than the weeks the credit-metered resolver needs.
+SCOUT_ENABLED = _b("SCOUT_ENABLED", "true")
+# Closed trades we must observe before judging a trader at all.
+MIN_OBSERVED_SELLS = _i("MIN_OBSERVED_SELLS", "4")
+# Score (same 0-100 scale as the leaderboard) a scouted trader must reach to be copied.
+MIN_SCOUT_SCORE = _f("MIN_SCOUT_SCORE", "60")
+# Ignore dust closes when scoring — they are noise, not evidence.
+SCOUT_MIN_SELL_USD = _f("SCOUT_MIN_SELL_USD", "250")
+# On a host with no persistent disk the scout record is wiped every restart. The alerts
+# feed buffers ~10,000 events, so we page back through sells once at startup to rebuild
+# it. 15 pages x 200 costs ~1,875 credits and covers roughly 9 hours of closes.
+SCOUT_BACKFILL_PAGES = _i("SCOUT_BACKFILL_PAGES", "15")
 
 # Mirror the whale's EXIT as well as their entry. Without this the bot copies entries and
 # then applies its own invented exit ladder — a different strategy with different
@@ -318,6 +350,27 @@ def validate() -> list[str]:
 
     if TRADING_MODE not in ("PAPER", "LIVE"):
         errors.append(f"TRADING_MODE must be PAPER or LIVE, got '{TRADING_MODE}'.")
+
+    # The leaderboard decides which traders the bot is ALLOWED to copy, so a bad window
+    # name here is not cosmetic: the call 400s, the window contributes no traders, and
+    # the bot looks like it is running fine while being unable to trade. This was the
+    # root cause of a 48-minute live run that saw 258 alerts and took 0 trades.
+    _ALLOWED_WINDOWS = ("24h", "7d", "30d", "all")
+    _bad = [w for w in LEADERBOARD_WINDOWS if w not in _ALLOWED_WINDOWS]
+    if _bad:
+        errors.append(
+            f"LEADERBOARD_WINDOWS contains {_bad}, which the API rejects with HTTP 400. "
+            f"Allowed: {', '.join(_ALLOWED_WINDOWS)}."
+        )
+    if not LEADERBOARD_WINDOWS:
+        errors.append("LEADERBOARD_WINDOWS is empty — no trader would ever be verified.")
+    elif not ({"30d", "all"} & set(LEADERBOARD_WINDOWS)):
+        warnings.append(
+            "LEADERBOARD_WINDOWS has no long window (30d/all). Measured 2026-10-03: with "
+            "24h+7d only, 0 of 90 Solana buy alerts came from a trader clearing the "
+            "quality floor — the elite traders in the Solana feed rank on the longer "
+            "windows. Use 24h,7d,30d,all."
+        )
 
     if TRADING_MODE == "LIVE":
         if not SOLANA_PRIVATE_KEY:

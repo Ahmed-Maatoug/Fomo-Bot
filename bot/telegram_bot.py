@@ -354,6 +354,38 @@ class TelegramControlBot:
                 f"Signals recorded: {signal_count}\n"
                 f"Traders tracked: {trader_count}\n"
             )
+
+            # ---- Why no trades? ----
+            # The bot once ran 48 minutes, logged 258 alerts and took 0 trades, and
+            # /status could not say why. These blocks answer it: who we are allowed to
+            # copy, and what every rejected signal was rejected for.
+            copyable = []
+            if hasattr(self, "auto_trader") and self.auto_trader:
+                try:
+                    copyable = await self.auto_trader.copyable_traders(limit=6)
+                except Exception:
+                    copyable = []
+
+            msg += (
+                f"\n<b>Trader scout:</b>\n"
+                f"Closes observed: {auto_stats.get('scout_closes_observed', 0)}\n"
+                f"Copyable now: <b>{len(copyable)}</b>\n"
+            )
+            for t in copyable:
+                msg += (f"  @{t['handle'][:18]} score {t['score']:.0f} "
+                        f"({t['trades']} closes)\n")
+            if not copyable:
+                msg += ("  <i>none yet - the bot copies only traders whose closes it has "
+                        f"scored above {settings.MIN_SCOUT_SCORE:.0f}, needing "
+                        f"{settings.MIN_OBSERVED_SELLS}+ observed closes each.</i>\n")
+
+            skips = auto_stats.get("skip_totals") or {}
+            if skips:
+                msg += "\n<b>Why signals were skipped:</b>\n"
+                for reason, n in list(skips.items())[:8]:
+                    msg += f"  {reason}: {n}\n"
+
+            msg += f"\nFOMO credits today: {auto_stats.get('credits_today', '-')}\n"
             await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
         except Exception as e:
             await update.message.reply_text(f"Error: {e}")

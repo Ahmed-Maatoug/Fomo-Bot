@@ -287,29 +287,77 @@ async def test_stop_loss():
     check("book reflects the loss", p["current_balance"] < 100.0, f"${p['current_balance']:.2f}")
 
 
-async def test_unreliable_price_does_not_trigger_exit():
+async def test_unreliable_price_protects_but_does_not_profit_take():
     """
-    A price our two sources disagree about must never trigger an exit. The decimals bug
-    produced a 1000x-wrong price that instantly fired the whole ladder; a 16,000x-wrong
-    DexScreener pair would instantly fire the stop loss.
+    Two layers, two different jobs.
+
+    LAYER 1 - MarketData._merge: an order-of-magnitude disagreement is not volatility,
+    it is the decimals (1000x) / bad-pair (16,000x) bug signature. No usable price.
+
+    LAYER 2 - the engine: a merely *noisy* disagreement must not BANK a tier, but it must
+    still protect the position. The old behaviour skipped the position entirely, which
+    left it with no stop loss at all while Jupiter and DexScreener differed by 12-33% on
+    a fast mover. An uncertain stop costs a little; no stop costs the whole position.
     """
-    print("\n[7] Low-confidence prices must not trigger exits")
+    print("\n[7] Low-confidence prices: protect, never profit-take")
+
+    # ---- Layer 1: the decimals bug never reaches the engine at all ----
+    from core.market_data import MarketData, UNUSABLE_SPREAD_PCT, CONSENSUS_TOLERANCE_PCT
+    md_real = MarketData()
+    jup = {"price_usd": 1.0, "source": "jupiter", "decimals": 6}
+    dex_1000x = {"price_usd": 0.001, "source": "dexscreener", "symbol": "TEST",
+                 "liquidity_usd": 500_000.0}
+    check("a 1000x source disagreement yields NO price",
+          md_real._merge("MINT_TEST", jup, dex_1000x, require_consensus=False) is None)
+    check("market_data tolerance comes from settings",
+          CONSENSUS_TOLERANCE_PCT == settings.PRICE_CONSENSUS_TOLERANCE_PCT,
+          f"{CONSENSUS_TOLERANCE_PCT} vs {settings.PRICE_CONSENSUS_TOLERANCE_PCT}")
+
+    # A noisy-but-plausible disagreement stays usable, and takes the CONSERVATIVE side.
+    dex_noisy = dict(dex_1000x, price_usd=1.0 * (1 + (CONSENSUS_TOLERANCE_PCT + 10) / 100))
+    noisy = md_real._merge("MINT_TEST", jup, dex_noisy, require_consensus=False)
+    check("a noisy disagreement still prices the position",
+          noisy is not None and noisy["confidence"] == "low")
+    check("and it uses the LOWER of the two prices",
+          noisy and abs(noisy["price_usd"] - 1.0) < 1e-12, f"{noisy['price_usd'] if noisy else '?'}")
+    check("while opening a position still requires consensus",
+          md_real._merge("MINT_TEST", jup, dex_noisy, require_consensus=True) is None)
+
+    # ---- Layer 2: the engine, on a low-confidence price ----
     db = await fresh_db(balance=100.0)
     md = FakeMarketData()
     engine = TradeEngine(db, md)
-    await open_test_position(db, engine, md, size=10.0, entry=1.0)
+    await open_test_position(db, engine, md, size=10.0, entry=1.0, sl_pct=15.0)
+    entry = float((await db.get_open_trades())[0]["entry_price"])
 
-    md.price = 0.001            # a 1000x-wrong price...
-    md.confidence = "low"       # ...that the sources disagree about
+    # Above the stop AND above TP1: hold, and bank nothing.
+    md.price = entry * (1 + (settings.TIERED_TP1_PCT + 10) / 100)
+    md.confidence = "low"
     closed = await engine.check_and_close_positions()
-    check("no exit on a low-confidence price", len(closed) == 0,
+    t = await db.get_open_trades()
+    check("no exit above the stop on a low-confidence price", len(closed) == 0,
           "exited on bad data" if closed else "held")
-    check("position still open", len(await db.get_open_trades()) == 1)
+    check("and NO profit-taking on a low-confidence price",
+          len(t) == 1 and (t[0]["is_scaled_out"] or 0) == 0,
+          f"stage={t[0]['is_scaled_out'] if t else '?'}")
 
-    md.price = None             # total price outage
+    # Below the stop: the stop MUST fire even though the price is uncertain.
+    md.price = entry * 0.70
     closed = await engine.check_and_close_positions()
+    check("the stop loss DOES fire on a low-confidence price",
+          len(closed) == 1 and closed[0]["status"] == "CLOSED_SL",
+          closed[0]["status"] if closed else "nothing closed")
+    check("position is closed", len(await db.get_open_trades()) == 0)
+
+    # ---- No price at all: never act on nothing ----
+    db2 = await fresh_db(balance=100.0)
+    md2 = FakeMarketData()
+    eng2 = TradeEngine(db2, md2)
+    await open_test_position(db2, eng2, md2, size=10.0, entry=1.0)
+    md2.price = None
+    closed = await eng2.check_and_close_positions()
     check("no exit when price is unavailable", len(closed) == 0)
-    check("position still open", len(await db.get_open_trades()) == 1)
+    check("position still open", len(await db2.get_open_trades()) == 1)
 
 
 async def test_no_double_settlement():
@@ -538,6 +586,101 @@ async def test_phantom_detection_needs_a_real_read():
         settings.TRADING_MODE = "PAPER"
 
 
+async def test_scout_score_respects_sample_size():
+    """
+    The scout is now the primary way a trader becomes copyable, so its score directly
+    sets position size (>=90 full, >=80 0.85x, >=70 0.65x, >=60 0.45x, below 60 no trade).
+
+    The first version ADDED a sample-size bonus, which let a trader with 4 observed
+    closes and 4 wins score 91 — identical sizing to a leaderboard pro with 3,886
+    trades. Four data points is noise. Sample size must SCALE the edge, so a thin record
+    can still be copied but only at the smallest size.
+    """
+    print("\n[15] Scout score must scale with how much we have actually watched")
+    from core.auto_trader import AutoTrader
+    f = AutoTrader._scout_score
+    floor = settings.MIN_SCOUT_SCORE
+
+    thin_perfect = f(4, 4, 4_000, 0)         # flawless, but only 4 closes
+    medium = f(10, 7, 9_000, 2_000)
+    long_proven = f(40, 28, 40_000, 12_000)
+    loser = f(10, 3, 3_000, 7_000)
+    coinflip = f(4, 2, 2_000, 1_800)
+
+    print(f"      thin_perfect={thin_perfect}  medium={medium}  "
+          f"long_proven={long_proven}  loser={loser}  coinflip={coinflip}")
+
+    check("a flawless but thin record can be copied", thin_perfect >= floor,
+          f"{thin_perfect} >= {floor}")
+    check("...but only at the SMALLEST size tier", thin_perfect < 70.0,
+          f"{thin_perfect} must stay under the 0.65x tier")
+    check("a longer record of the same quality scores higher",
+          long_proven > medium > thin_perfect,
+          f"{long_proven} > {medium} > {thin_perfect}")
+    check("full size requires a long watched record", long_proven >= 90.0,
+          f"{long_proven}")
+    check("a losing trader is rejected", loser < floor, f"{loser} < {floor}")
+    check("a coinflip trader is rejected", coinflip < floor, f"{coinflip} < {floor}")
+    check("no sample size rescues a negative edge", f(200, 60, 30_000, 90_000) < floor)
+
+    # Sizing must actually follow the score, or scoring is decorative.
+    rm = RiskManager(await fresh_db(balance=100.0))
+    thin_size = rm.calculate_position_size(trust_score=thin_perfect, current_balance=100.0)
+    proven_size = rm.calculate_position_size(trust_score=long_proven, current_balance=100.0)
+    check("a thin-record trader is sized smaller than a proven one",
+          0 < thin_size < proven_size, f"${thin_size:.2f} vs ${proven_size:.2f}")
+
+
+async def test_every_quality_tier_can_actually_trade():
+    """
+    REGRESSION, measured on the real $89.74 book on 2026-10-03.
+
+    MAX_POSITION_SIZE_PCT was 5%, which truncated every position below its risk-implied
+    size and pushed the lower quality tiers under MIN_POSITION_SIZE_USD. The scout tier
+    (score 60-69) sized to $2.02 at a full book and was BLOCKED at $80 and below - so
+    the bot's primary signal source could open one position and then never again, with
+    the only symptom being a "size_zero" skip buried in a counter.
+
+    A quality tier the bot is willing to copy must be a tier it can actually size.
+    """
+    print("\n[16] Every tier the bot will copy must produce a tradeable size")
+    rm = RiskManager(await fresh_db(balance=100.0))
+
+    # The sizing tiers in calculate_position_size, by the score that lands in each.
+    tiers = {"elite": 95, "good": 85, "ok": 75, "scout": 66}
+    # A realistic book as positions open against it.
+    for bal in (89.74, 80.0, 70.0):
+        for name, score in tiers.items():
+            size = rm.calculate_position_size(trust_score=score, current_balance=bal)
+            check(f"{name} tier is tradeable at a ${bal:.0f} book", size > 0,
+                  f"${size:.2f}" if size else "BLOCKED by MIN_POSITION_SIZE_USD")
+
+    # Below that the book is in real drawdown and tiers DO start dropping out. That is
+    # intended, but it must degrade in quality order — the thinnest-evidence tier stands
+    # down first and the proven ones keep trading — never all at once.
+    deep = {n: rm.calculate_position_size(trust_score=sc, current_balance=45.0)
+            for n, sc in tiers.items()}
+    print(f"      at a $45 book (50% drawdown): "
+          + "  ".join(f"{n}={'$%.2f' % v if v else 'stood down'}" for n, v in deep.items()))
+    check("in a deep drawdown the proven tiers keep trading", deep["elite"] > 0,
+          f"${deep['elite']:.2f}")
+    check("and sizing degrades in quality order",
+          deep["elite"] >= deep["good"] >= deep["ok"] >= deep["scout"],
+          " >= ".join(f"{v:.2f}" for v in deep.values()))
+
+    # Risk discipline must survive the larger cap: the whole point of the ceiling.
+    worst = rm.calculate_position_size(trust_score=100, current_balance=100.0,
+                                       conviction=1.5)
+    check("a single position still cannot exceed the dollar ceiling",
+          worst <= settings.MAX_POSITION_SIZE_USD, f"${worst:.2f}")
+    check("a single position stays within the book percentage",
+          worst <= 100.0 * settings.MAX_POSITION_SIZE_PCT / 100 * 1.5 + 0.01,
+          f"${worst:.2f}")
+    heat = settings.MAX_RISK_PER_TRADE_PCT * settings.MAX_OPEN_POSITIONS
+    check("total portfolio heat stays sane", heat <= 15.0,
+          f"{heat:.0f}% if every open position stopped out at once")
+
+
 async def main():
     print("=" * 78)
     print("FOMO BOT — INTEGRATION TESTS (PAPER mode, throwaway DB, no network)")
@@ -545,12 +688,14 @@ async def main():
 
     for t in (test_position_cap_blocks_all_in, test_risk_gates, test_full_ladder,
               test_trail_does_not_preempt_ladder, test_trail_protects_after_tp1,
-              test_stop_loss, test_unreliable_price_does_not_trigger_exit,
+              test_stop_loss, test_unreliable_price_protects_but_does_not_profit_take,
               test_no_double_settlement, test_exposure_and_duplicates,
               test_balance_never_negative, test_mirror_whale_sell,
               test_trader_scoring_discriminates,
               test_rpc_outage_cannot_zero_the_book,
-              test_phantom_detection_needs_a_real_read):
+              test_phantom_detection_needs_a_real_read,
+              test_scout_score_respects_sample_size,
+              test_every_quality_tier_can_actually_trade):
         try:
             await t()
         except Exception as e:

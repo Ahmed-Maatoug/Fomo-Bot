@@ -613,6 +613,17 @@ async def main():
     )
     auto_trader.solana_trader = solana_trader
 
+    # Rebuild the trader scout from the feed's buffered history. On a host with no
+    # persistent disk this record is wiped every restart, and without it the bot has no
+    # qualified traders to copy and trades nothing for hours.
+    try:
+        bf = await auto_trader.backfill_scout()
+        if bf.get("closes"):
+            logger.info("Trader scout seeded: %d closes over ~%.1fh, %d traders qualify",
+                        bf["closes"], bf.get("hours", 0), bf.get("qualified", 0))
+    except Exception as e:
+        logger.warning("Scout backfill skipped: %s", e)
+
     bot = TelegramControlBot(db, engine, trader_scorer)
     bot.market_data = market_data
     bot.token_checker = token_checker

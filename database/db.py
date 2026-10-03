@@ -192,6 +192,23 @@ class Database:
                     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 )""",
                 "CREATE INDEX IF NOT EXISTS idx_trades_opened ON paper_trades(opened_at)",
+
+                # Trader scout: our OWN measured record of every trader seen closing a
+                # position in the alert feed. Free to collect (sell alerts carry a signed
+                # realizedPnlUsd) and a stronger quality signal than leaderboard rank,
+                # because it is what we watched them actually do.
+                """CREATE TABLE IF NOT EXISTS trader_observations (
+                    handle TEXT PRIMARY KEY,
+                    closes INTEGER DEFAULT 0,
+                    wins INTEGER DEFAULT 0,
+                    losses INTEGER DEFAULT 0,
+                    gross_win_usd REAL DEFAULT 0,
+                    gross_loss_usd REAL DEFAULT 0,
+                    realized_usd REAL DEFAULT 0,
+                    first_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    last_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )""",
+                "CREATE INDEX IF NOT EXISTS idx_obs_realized ON trader_observations(realized_usd)",
             ]
             for mig in migrations:
                 try:
@@ -1347,6 +1364,59 @@ class Database:
             cur = await conn.execute(
                 "SELECT * FROM ledger ORDER BY id DESC LIMIT ?", (limit,)
             )
+            return [dict(r) for r in await cur.fetchall()]
+
+
+    # ──────────────────────────────────────────────
+    #  Trader scout — our own measured record of each trader
+    # ──────────────────────────────────────────────
+
+    async def record_trader_close(self, handle: str, realized_usd: float) -> None:
+        """
+        Record one observed position close. Called for EVERY sell alert in the feed, not
+        only tokens we hold — that is what makes the record broad enough to be useful.
+        """
+        if not handle:
+            return
+        win = 1 if realized_usd > 0 else 0
+        loss = 1 if realized_usd < 0 else 0
+        async with self._connect() as conn:
+            await self._setup_conn(conn)
+            await conn.execute(
+                """INSERT INTO trader_observations
+                       (handle, closes, wins, losses, gross_win_usd, gross_loss_usd, realized_usd)
+                   VALUES (?, 1, ?, ?, ?, ?, ?)
+                   ON CONFLICT(handle) DO UPDATE SET
+                       closes = closes + 1,
+                       wins = wins + ?,
+                       losses = losses + ?,
+                       gross_win_usd = gross_win_usd + ?,
+                       gross_loss_usd = gross_loss_usd + ?,
+                       realized_usd = realized_usd + ?,
+                       last_seen = CURRENT_TIMESTAMP""",
+                (handle, win, loss,
+                 max(0.0, realized_usd), abs(min(0.0, realized_usd)), realized_usd,
+                 win, loss,
+                 max(0.0, realized_usd), abs(min(0.0, realized_usd)), realized_usd),
+            )
+            await conn.commit()
+
+    async def get_trader_observation(self, handle: str) -> dict | None:
+        async with self._connect() as conn:
+            await self._setup_conn(conn)
+            cur = await conn.execute(
+                "SELECT * FROM trader_observations WHERE handle = ?", (handle,))
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+    async def get_scouted_traders(self, min_closes: int = 4, limit: int = 50) -> list[dict]:
+        async with self._connect() as conn:
+            await self._setup_conn(conn)
+            cur = await conn.execute(
+                """SELECT * FROM trader_observations
+                   WHERE closes >= ?
+                   ORDER BY realized_usd DESC LIMIT ?""",
+                (min_closes, limit))
             return [dict(r) for r in await cur.fetchall()]
 
     # ──────────────────────────────────────────────

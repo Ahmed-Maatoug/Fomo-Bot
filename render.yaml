@@ -89,8 +89,19 @@ services:
         value: "15"
       - key: MIN_POSITION_SIZE_USD
         value: "2"
+      # MEASURED 2026-10-03 on the real $89.74 book. At 5% this cap truncated every
+      # position BELOW its risk-implied size, so actual risk per trade was ~1% rather
+      # than the configured 2%, and the lower quality tiers fell under the $2 minimum:
+      #   tier mult 0.45 (scout)       -> $2.02 at $89.74, BLOCKED at $80 and below
+      #   tier mult 0.65               -> BLOCKED below a $60 book
+      #   any tier with conviction 0.6 -> the two lower tiers BLOCKED outright
+      # The scout is now the primary signal source, so that lockout meant the main
+      # signal path could open one position ever. At 10% every tier is viable and the
+      # risk-first formula (risk_usd / stop_distance) governs again. Portfolio heat is
+      # unchanged: MAX_RISK_PER_TRADE_PCT 2% x MAX_OPEN_POSITIONS 5 = 10% max drawdown,
+      # and MAX_POSITION_SIZE_USD stays the absolute backstop.
       - key: MAX_POSITION_SIZE_PCT
-        value: "5"
+        value: "10"
       - key: MAX_RISK_PER_TRADE_PCT
         value: "2"
       - key: MAX_OPEN_POSITIONS
@@ -151,8 +162,16 @@ services:
         value: "0.5"
       - key: REQUIRE_PRICE_CONSENSUS
         value: "true"
+      # 12% was too tight for memecoins: Jupiter and DexScreener routinely differ by
+      # 12-33% on a fast mover, and every one of those reads was discarded. Opening a
+      # position still requires agreement inside this band; monitoring an already-open
+      # one falls back to the conservative price so the stop loss keeps working.
       - key: PRICE_CONSENSUS_TOLERANCE_PCT
-        value: "12"
+        value: "20"
+      # Beyond this the disagreement is not volatility, it is the decimals (1000x) or
+      # bad-pair (16,000x) bug signature. No usable price at all.
+      - key: PRICE_UNUSABLE_SPREAD_PCT
+        value: "100"
 
       # ---- Signal sourcing ----
       - key: MAX_SIGNAL_AGE_SECONDS      # how stale a whale entry may be
@@ -181,8 +200,17 @@ services:
         value: "7200"
       - key: LEADERBOARD_REFRESH_SECONDS
         value: "43200"
+      # MEASURED 2026-10-03, and this was the root cause of "258 alerts, 0 trades":
+      # with only 24h+7d, 0 of 90 Solana buy alerts came from a trader who clears the
+      # quality floor. The elite traders who actually show up in the Solana feed rank on
+      # the LONGER windows, not the recent ones:
+      #   24h+7d        ->  60 quality handles ->  0/90 copyable  (0.0/hour)
+      #   +30d          -> 116 quality handles ->  2/90 copyable  (0.6/hour)
+      #   +all          -> 165 quality handles ->  4/90 copyable  (1.3/hour)
+      # Four windows cost 1,000 credits per 12h refresh (2,000/day), which is what the
+      # 180,000/month budget was already sized for.
       - key: LEADERBOARD_WINDOWS
-        value: 24h,7d
+        value: 24h,7d,30d,all
       # Only ~8% of traders in the alerts feed are on any leaderboard. Resolving one
       # costs 2,500 credits and is cached permanently, so this is budgeted per day.
       - key: RESOLVE_UNKNOWN_TRADERS
@@ -224,6 +252,24 @@ services:
       # stop-losses an open position. Render sets RENDER_EXTERNAL_URL itself.
       - key: KEEPALIVE_INTERVAL_SECONDS
         value: "600"
+      # ---- Trader scout ----
+      # The leaderboard alone qualified nobody: 0 of 258 alerts in 48 minutes came from
+      # a verified trader. Sell alerts carry a signed realizedPnlUsd, so the bot builds
+      # its own track record from the free feed and copies only traders it has scored.
+      - key: SCOUT_ENABLED
+        value: "true"
+      - key: MIN_OBSERVED_SELLS          # closes needed before a trader is scoreable
+        value: "4"
+      - key: MIN_SCOUT_SCORE             # win rate + profit factor + sample size, /100
+        value: "60"
+      - key: SCOUT_MIN_SELL_USD          # ignore dust closes
+        value: "250"
+      # The record lives in SQLite and Render's disk is ephemeral, so every restart would
+      # start blind. The alert feed buffers ~10,000 events: page back through them once at
+      # boot to rebuild roughly 9 hours of closes for ~1,875 credits.
+      - key: SCOUT_BACKFILL_PAGES
+        value: "15"
+
       - key: UNVERIFIED_MIN_WHALE_USD
         value: "5000"
       - key: RESOLVE_AFTER_SIGHTINGS

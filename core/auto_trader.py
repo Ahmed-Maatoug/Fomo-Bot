@@ -102,6 +102,7 @@ class AutoTrader:
         self._resolution_day = None
         self._resolved_cache = {}          # handle -> trader dict or None (unqualified)
         self._handle_sightings = {}        # handle -> qualifying buys seen (resolver priority)
+        self._scout_observations = 0       # position closes observed for trader scouting
 
     def _headers(self):
         return {"Authorization": f"Bearer {FOMO_API_KEY}", "Accept": "application/json"}
@@ -550,9 +551,11 @@ class AutoTrader:
             usd = float(usd) if usd is not None else 0.0
             age = self._alert_age_seconds(a)
 
-            if kind == "sell" and settings.MIRROR_WHALE_SELLS and mint:
-                done = await self._mirror_sell(handle, mint, usd, a.get("token"))
-                exits.extend(done)
+            if kind == "sell":
+                # Score the trader on this close whether or not we hold the token.
+                await self._observe_close(a)
+                if settings.MIRROR_WHALE_SELLS and mint:
+                    exits.extend(await self._mirror_sell(handle, mint, usd, a.get("token")))
                 continue
 
             if kind != "buy":
@@ -605,6 +608,126 @@ class AutoTrader:
             )
 
         return candidates, exits
+
+
+
+    async def backfill_scout(self) -> dict:
+        """
+        Seed the trader record from the alert feed's buffered history.
+
+        Without this the scout restarts empty after every deploy — which on a host with
+        no persistent disk is every deploy — and the bot trades nothing for hours while
+        it re-learns traders it already knew.
+        """
+        if not settings.SCOUT_ENABLED or not FOMO_API_KEY:
+            return {"pages": 0, "closes": 0}
+
+        existing = await self.db.get_scouted_traders(min_closes=1, limit=1)
+        if existing:
+            logger.info("Scout record already populated — skipping backfill")
+            return {"pages": 0, "closes": 0, "skipped": True}
+
+        session = await self._get_session()
+        cursor = None
+        pages = closes = 0
+        oldest = newest = None
+
+        logger.info("Backfilling trader scout from alert history (up to %d pages)...",
+                    settings.SCOUT_BACKFILL_PAGES)
+
+        for _ in range(max(0, settings.SCOUT_BACKFILL_PAGES)):
+            params = {"limit": "200", "type": "sell"}
+            if cursor:
+                params["cursor"] = cursor
+            try:
+                async with session.get(f"{FOMO_API}/v2/alerts", params=params,
+                                       timeout=aiohttp.ClientTimeout(total=20)) as resp:
+                    if resp.status != 200:
+                        logger.warning("Scout backfill: HTTP %d", resp.status)
+                        break
+                    data = await resp.json()
+            except Exception as e:
+                logger.warning("Scout backfill error: %s", e)
+                break
+
+            await self._spend_credits(125, "scout backfill")
+            pages += 1
+            batch = data.get("alerts") or []
+            if not batch:
+                break
+
+            for a in batch:
+                ts = a.get("ts")
+                if ts:
+                    oldest = min(oldest, ts) if oldest else ts
+                    newest = max(newest, ts) if newest else ts
+                # Register the id the same way the live paths do. Without this the
+                # websocket's replay buffer re-delivers alerts the backfill already
+                # counted, double-weighting whichever traders happen to sit in the
+                # overlap window and corrupting the record we size positions from.
+                aid = a.get("id") or a.get("eventId")
+                if aid:
+                    if aid in self._seen_alerts:
+                        continue
+                    self._seen_alerts[aid] = time.monotonic()
+                before = self._scout_observations
+                await self._observe_close(a)
+                closes += self._scout_observations - before
+
+            cursor = data.get("nextCursor")
+            if not cursor or not data.get("hasMore"):
+                break
+            await asyncio.sleep(0.25)
+
+        span_h = ((newest - oldest) / 1000 / 3600) if (oldest and newest) else 0.0
+        rows = await self.db.get_scouted_traders(min_closes=settings.MIN_OBSERVED_SELLS,
+                                                 limit=500)
+        qualified = 0
+        for r in rows:
+            if await self._scout_trader(r["handle"]):
+                qualified += 1
+
+        logger.info(
+            "Scout backfill: %d pages, %d closes over ~%.1fh, %d traders with >=%d closes, "
+            "%d qualify to copy",
+            pages, closes, span_h, len(rows), settings.MIN_OBSERVED_SELLS, qualified,
+        )
+        return {"pages": pages, "closes": closes, "hours": span_h,
+                "with_min_closes": len(rows), "qualified": qualified}
+
+    async def _observe_close(self, alert: dict) -> None:
+        """
+        Record one observed position close for trader scouting.
+
+        Called for every sell alert in the feed, not only tokens we hold: a record built
+        from our own handful of positions would take months, while the full feed carries
+        ~130 sells/hour and builds a usable record within hours.
+        """
+        if not settings.SCOUT_ENABLED:
+            return
+        handle = alert.get("trader")
+        if not handle:
+            return
+        # Only realizedPnlUsd is evidence. The old fallback to usdValue was dangerous:
+        # usdValue is the gross size of the trade, so a trader dumping a loser for
+        # $5,000 would have been recorded as a $5,000 WIN — inflating the record of
+        # exactly the traders we most need to avoid. Verified 2026-10-03 that 200/200
+        # sell alerts carry realizedPnlUsd, so nothing is lost by requiring it.
+        realized = alert.get("realizedPnlUsd")
+        if realized is None:
+            return
+        try:
+            realized = float(realized)
+        except (TypeError, ValueError):
+            return
+        # Dust closes are noise, not evidence.
+        if abs(realized) < settings.SCOUT_MIN_SELL_USD:
+            return
+        try:
+            await self.db.record_trader_close(handle, realized)
+            self._scout_observations += 1
+        except Exception as e:
+            logger.debug("scout: could not record close for @%s: %s", handle, e)
 
     async def _mirror_sell(self, handle: str, mint: str, usd: float, symbol: str) -> list[dict]:
         """
@@ -668,6 +791,73 @@ class AutoTrader:
                     except Exception as e:
                         logger.error("mirror-exit notification failed: %s", e)
         return exits
+
+
+    # ──────────────────────────────────────────────
+    #  Trader scout scoring
+    # ──────────────────────────────────────────────
+
+    @staticmethod
+    def _scout_score(closes: int, wins: int, gross_win: float, gross_loss: float) -> float:
+        """
+        Score a trader from positions WE watched them close. Same 0-100 scale as the
+        leaderboard score so the two are interchangeable downstream.
+
+        Win rate alone is gameable by a trader who takes many tiny wins and rare huge
+        losses, so profit factor (gross wins / gross losses) carries the most weight.
+
+        Sample size SCALES the edge rather than adding to it. Added, it let a trader with
+        4 observed closes and 4 wins score 91 — the same sizing tier as a leaderboard pro
+        with 3,886 trades — so the bot would take a full-size position on four data
+        points, which is noise. Scaled, the same trader lands just above the copy floor
+        and gets the smallest position, and the score climbs toward full size only as the
+        record we actually watched gets long enough to mean something.
+        """
+        if closes <= 0:
+            return 0.0
+        win_rate = wins / closes
+        pf = (gross_win / gross_loss) if gross_loss > 0 else (3.0 if gross_win > 0 else 0.0)
+
+        wr_pts = min(45.0, win_rate * 60.0)              # 50% -> 30, 75%+ -> 45
+        pf_pts = max(0.0, min(50.0, (pf - 1.0) * 33.0))  # 1.0 -> 0, 2.0 -> 33, 2.5+ -> 50
+        edge = wr_pts + pf_pts                           # 95 for a flawless record
+
+        # 4 closes -> 0.69, 10 -> 0.78, 20 -> 0.87, 40+ -> 1.00. A scouted trader needs a
+        # genuinely long watched record before they are sized like a proven one.
+        confidence = 0.55 + 0.45 * (min(closes, 40) / 40.0) ** 0.5
+        return round(min(100.0, edge * confidence), 1)
+
+    async def _scout_trader(self, handle: str) -> dict | None:
+        """A trader we have personally watched close enough positions profitably."""
+        if not settings.SCOUT_ENABLED or not handle:
+            return None
+        obs = await self.db.get_trader_observation(handle)
+        if not obs:
+            return None
+        closes = int(obs.get("closes") or 0)
+        if closes < settings.MIN_OBSERVED_SELLS:
+            return None
+        realized = float(obs.get("realized_usd") or 0.0)
+        if realized <= 0:
+            return None
+        score = self._scout_score(
+            closes, int(obs.get("wins") or 0),
+            float(obs.get("gross_win_usd") or 0.0),
+            float(obs.get("gross_loss_usd") or 0.0))
+        if score < settings.MIN_SCOUT_SCORE:
+            return None
+        return {
+            "handle": handle,
+            "display_name": handle,
+            "pnl": realized,
+            "volume": float(obs.get("gross_win_usd") or 0) + float(obs.get("gross_loss_usd") or 0),
+            "trades": closes,
+            "followers": 0,
+            "score": score,
+            "roi_pct": 0.0,
+            "window": "scouted",
+            "scouted": True,
+        }
 
     async def _resolve_trader(self, handle: str) -> dict | None:
         """
@@ -776,8 +966,19 @@ class AutoTrader:
         return trader
 
     async def _trader_for(self, handle: str) -> dict | None:
-        """Leaderboard hit, else cached/resolved record, else an unverified fallback."""
+        """
+        Leaderboard hit, else a trader we have SCOUTED ourselves, else a paid resolution,
+        else the unverified fallback.
+
+        The scout comes before the paid lookup deliberately: it costs nothing and is
+        based on positions we watched them actually close, which is better evidence than
+        a leaderboard ranking snapshot.
+        """
         trader = self._elite_traders.get(handle)
+        if trader:
+            return trader
+
+        trader = await self._scout_trader(handle)
         if trader:
             return trader
 
@@ -986,9 +1187,12 @@ class AutoTrader:
             usd = alert.get("usdValue")
             usd = float(usd) if usd is not None else 0.0
 
-            # Mirror exits first and unconditionally.
-            if kind == "sell" and settings.MIRROR_WHALE_SELLS and mint:
-                await self._mirror_sell(handle, mint, usd, alert.get("token"))
+            # Mirror exits first and unconditionally, and score the trader on this
+            # close whether or not we hold the token.
+            if kind == "sell":
+                await self._observe_close(alert)
+                if settings.MIRROR_WHALE_SELLS and mint:
+                    await self._mirror_sell(handle, mint, usd, alert.get("token"))
                 return
 
             if kind != "buy" or not mint or mint in SKIP_MINTS:
@@ -1254,6 +1458,28 @@ class AutoTrader:
     #  Stats
     # ──────────────────────────────────────────────
 
+    async def copyable_traders(self, limit: int = 8) -> list[dict]:
+        """
+        Who the bot is allowed to copy at this moment, best first.
+
+        /status reported 258 alerts and 0 trades with no way to tell whether the problem
+        was the feed, the gates, or an empty trader list. This is the answer to that.
+        """
+        out = []
+        if not settings.SCOUT_ENABLED:
+            return out
+        try:
+            rows = await self.db.get_scouted_traders(
+                min_closes=settings.MIN_OBSERVED_SELLS, limit=500)
+        except Exception:
+            return out
+        for r in rows:
+            t = await self._scout_trader(r["handle"])
+            if t:
+                out.append(t)
+        out.sort(key=lambda t: -t["score"])
+        return out[:limit]
+
     def get_stats(self) -> dict:
         return {
             "scan_count": self._scan_count,
@@ -1273,6 +1499,8 @@ class AutoTrader:
             "credits_today": f"{self._credits_spent}/{settings.DAILY_CREDIT_BUDGET}",
             "traders_resolved_cached": len(self._resolved_cache),
             "handles_seen": len(self._handle_sightings),
+            "scout_closes_observed": self._scout_observations,
+            "scout_enabled": settings.SCOUT_ENABLED,
             "allow_unverified": settings.ALLOW_UNVERIFIED_TRADERS,
             "resolutions_today": f"{self._resolutions_today}/{settings.MAX_TRADER_RESOLUTIONS_PER_DAY}",
         }

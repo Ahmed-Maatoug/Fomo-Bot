@@ -252,17 +252,31 @@ class TokenChecker:
             verdict["reasons"].append(verdict["honeypot_reason"])
 
         if status_on("transfer_fee_upgradable") or status_on("transfer_hook_upgradable"):
-            verdict["risk_level"] = "HIGH"
-            verdict["reasons"].append("Transfer fee/hook is upgradable — sell cost can change")
+            # Nearly every Token-2022 memecoin carries these authorities, so treating the
+            # mere possibility as disqualifying rejected most of the tradeable universe.
+            # What actually costs money is a punitive CURRENT fee, which is checked below
+            # and does block. Keep this as a visible warning, not a veto.
+            if verdict["risk_level"] != "HIGH":
+                verdict["risk_level"] = "MEDIUM"
+            verdict["reasons"].append(
+                "Transfer fee/hook is upgradable (sell cost could change later)")
 
         # Token-2022 transfer fee: a high fee is a sell tax by another name.
         try:
             fee = info.get("transfer_fee") or {}
             if isinstance(fee, dict):
-                bps = float(fee.get("maximum_fee_rate") or fee.get("current_fee_rate") or 0)
-                if bps > 500:
+                cur_bps = float(fee.get("current_fee_rate") or 0)
+                max_bps = float(fee.get("maximum_fee_rate") or 0)
+                bps = max(cur_bps, max_bps)
+                # This is the check that actually protects the exit. Both numbers
+                # matter: current_fee_rate is what we pay today, maximum_fee_rate is the
+                # ceiling the fee authority can raise it to without warning. A token
+                # charging 0% today with a 100% ceiling is a sell tax waiting to happen.
+                if bps > settings.MAX_TRANSFER_FEE_BPS:
                     verdict["risk_level"] = "HIGH"
-                    verdict["reasons"].append(f"Transfer fee {bps / 100:.1f}% is punitive")
+                    verdict["reasons"].append(
+                        f"Transfer fee {bps / 100:.1f}% exceeds the "
+                        f"{settings.MAX_TRANSFER_FEE_BPS / 100:.1f}% limit")
         except (TypeError, ValueError):
             pass
 
