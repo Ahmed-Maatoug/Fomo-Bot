@@ -261,7 +261,13 @@ RESOLVE_AFTER_SIGHTINGS = _i("RESOLVE_AFTER_SIGHTINGS", "3")
 # observations within hours rather than the weeks the credit-metered resolver needs.
 SCOUT_ENABLED = _b("SCOUT_ENABLED", "true")
 # Closed trades we must observe before judging a trader at all.
-MIN_OBSERVED_SELLS = _i("MIN_OBSERVED_SELLS", "4")
+# 4 was a compromise forced by a broken backfill that could only recover 2.8 hours of
+# history, which left just 4 traders clearing the bar. At the feed-wide 51% win rate a
+# 4-of-4 record happens by luck 33% of the time, so most of those 4 were noise.
+# The backfill now recovers ~22 hours (2,556 closes over 1,190 traders), so the bar can
+# be where it should be: 6 closes cuts the luck rate to ~12% and still qualifies ~52
+# traders — an order of magnitude more supply than before, at much better evidence.
+MIN_OBSERVED_SELLS = _i("MIN_OBSERVED_SELLS", "6")
 # Score (same 0-100 scale as the leaderboard) a scouted trader must reach to be copied.
 MIN_SCOUT_SCORE = _f("MIN_SCOUT_SCORE", "60")
 # Ignore dust closes when scoring — they are noise, not evidence.

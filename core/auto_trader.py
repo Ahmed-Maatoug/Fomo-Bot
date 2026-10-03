@@ -654,7 +654,10 @@ class AutoTrader:
             return {"pages": 0, "closes": 0, "skipped": True}
 
         session = await self._get_session()
-        cursor = None
+        # `before` walks BACKWARD through history. The previous implementation used
+        # `cursor`, which resumes FORWARD toward newer alerts — so page 2 was always
+        # empty and the scout only ever saw the most recent couple of hours.
+        before = None
         pages = closes = 0
         oldest = newest = None
 
@@ -663,8 +666,8 @@ class AutoTrader:
 
         for _ in range(max(0, settings.SCOUT_BACKFILL_PAGES)):
             params = {"limit": "200", "type": "sell"}
-            if cursor:
-                params["cursor"] = cursor
+            if before:
+                params["before"] = before
             try:
                 async with session.get(f"{FOMO_API}/v2/alerts", params=params,
                                        timeout=aiohttp.ClientTimeout(total=20)) as resp:
@@ -700,8 +703,9 @@ class AutoTrader:
                 await self._observe_close(a)
                 closes += self._scout_observations - before
 
-            cursor = data.get("nextCursor")
-            if not cursor or not data.get("hasMore"):
+            # Opaque "<ts>.<id>" value; the API rejects a bare timestamp.
+            before = data.get("oldestCursor")
+            if not before or not data.get("hasMore"):
                 break
             await asyncio.sleep(0.25)
 
