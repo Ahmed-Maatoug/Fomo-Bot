@@ -209,10 +209,26 @@ LEADERBOARD_WINDOWS = [
 RESOLVE_UNKNOWN_TRADERS = _b("RESOLVE_UNKNOWN_TRADERS", "true")
 MAX_TRADER_RESOLUTIONS_PER_DAY = _i("MAX_TRADER_RESOLUTIONS_PER_DAY", "1")
 
-# Allow copying a trader we could NOT verify, on signal strength alone.
-# OFF by default: without a skill filter you are copying strangers, which is exactly the
-# hole that made the old trust score meaningless.
+# Allow copying a trader we could NOT verify against a leaderboard.
+#
+# MEASURED 2026-10-03 over a live websocket session: of 29 Solana buy alerts, exactly 1
+# came from a leaderboard-verified trader — a 3% verification rate. With this off the bot
+# ignores 97% of its signal flow and takes roughly 0.5 trades/hour.
+#
+# These are not random strangers: FOMO only emits alerts for traders it tracks, and the
+# rejected ones were posting $3k-$200k positions. They simply are not in the top 150 of
+# any leaderboard window. Turning this on trades them behind compensating controls:
+# a much higher conviction floor (UNVERIFIED_MIN_WHALE_USD), the LOWEST sizing tier, and
+# every safety, liquidity and price-consensus gate unchanged.
 ALLOW_UNVERIFIED_TRADERS = _b("ALLOW_UNVERIFIED_TRADERS", "false")
+
+# Conviction floor applied ONLY to unverified traders. We know nothing about their skill,
+# so we demand they are putting real money behind the call.
+UNVERIFIED_MIN_WHALE_USD = _f("UNVERIFIED_MIN_WHALE_USD", "5000")
+
+# Resolving a handle costs 2,500 credits and is cached forever, so spend the daily budget
+# on traders who actually keep producing signals rather than the first stranger seen.
+RESOLVE_AFTER_SIGHTINGS = _i("RESOLVE_AFTER_SIGHTINGS", "3")
 
 # Mirror the whale's EXIT as well as their entry. Without this the bot copies entries and
 # then applies its own invented exit ladder — a different strategy with different
@@ -274,6 +290,13 @@ PRICE_CHECK_INTERVALS = [300, 900, 3600, 14400, 86400]
 DATABASE_PATH = os.getenv("DATABASE_PATH", "data/fomo_bot.db")
 SUPPORTED_CHAINS = ["solana", "ethereum", "bsc", "base", "arbitrum"]
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
+
+# Self-ping to stop a Render FREE web service sleeping after ~15 minutes of no inbound
+# HTTP. Asleep, the websocket is dead and the 5-second stop-loss loop is not running.
+# 600s is comfortably inside the window. Set 0 to disable (e.g. on a Background Worker,
+# which never sleeps).
+KEEPALIVE_INTERVAL_SECONDS = _f("KEEPALIVE_INTERVAL_SECONDS", "600")
+KEEPALIVE_URL = os.getenv("KEEPALIVE_URL", "") or os.getenv("RENDER_EXTERNAL_URL", "")
 
 
 def validate() -> list[str]:

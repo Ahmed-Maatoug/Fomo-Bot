@@ -322,6 +322,81 @@ async def gas_keeper_loop(solana: SolanaLiveTrader, bot: TelegramControlBot, db:
             await asyncio.sleep(300)
 
 
+async def keepalive_loop(bot: TelegramControlBot):
+    """
+    Keep a Render free web service from sleeping.
+
+    A free Web Service spins down after ~15 minutes with no inbound HTTP. While it is
+    down the FOMO websocket is disconnected and position_check_loop is not running, so
+    open positions have NO stop loss. Pinging our own public URL counts as inbound
+    traffic and keeps the instance warm.
+
+    This PREVENTS sleep but cannot WAKE an instance that already slept, so an external
+    uptime pinger remains the more reliable backstop.
+    """
+    url = (settings.KEEPALIVE_URL or "").strip().rstrip("/")
+    if not url or settings.KEEPALIVE_INTERVAL_SECONDS <= 0:
+        return
+    target = f"{url}/health"
+    interval = settings.KEEPALIVE_INTERVAL_SECONDS
+    logger.info("Keepalive started: pinging %s every %.0fs to prevent spin-down",
+                target, interval)
+
+    import aiohttp as _aiohttp
+
+    # Render serves Brotli, which aiohttp cannot decode without the optional `brotli`
+    # package — advertising only gzip/deflate avoids a guaranteed failure on every ping.
+    # We also never read the body: the request reaching the router is what keeps the
+    # instance warm, and decoding it buys nothing.
+    headers = {"Accept-Encoding": "gzip, deflate", "User-Agent": "FOMO-Bot-Keepalive/1.0"}
+    consecutive_failures = 0
+    sess = None
+    await asyncio.sleep(60)
+
+    while True:
+        try:
+            if sess is None or sess.closed:
+                # ThreadedResolver for the same reason every other session in this
+                # codebase uses it: the default resolver intermittently times out here.
+                sess = _aiohttp.ClientSession(
+                    connector=_aiohttp.TCPConnector(
+                        resolver=_aiohttp.ThreadedResolver(), ssl=True),
+                    headers=headers,
+                )
+            async with sess.get(target, timeout=_aiohttp.ClientTimeout(total=30)) as r:
+                if r.status == 200:
+                    consecutive_failures = 0
+                    logger.debug("keepalive ok")
+                else:
+                    consecutive_failures += 1
+                    logger.warning("Keepalive got HTTP %d from %s", r.status, target)
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            consecutive_failures += 1
+            logger.warning("Keepalive ping failed (%d in a row): %s", consecutive_failures, e)
+            if sess and not sess.closed:
+                await sess.close()
+            sess = None
+            if consecutive_failures == 3:
+                try:
+                    await bot.notify_admin(
+                        "\u26a0\ufe0f <b>Keepalive is failing</b>\n\n"
+                        f"Could not reach <code>{target}</code> three times running.\n"
+                        "If this host sleeps, open positions stop being stop-lossed. "
+                        "Consider an external uptime pinger."
+                    )
+                except Exception:
+                    pass
+        try:
+            await asyncio.sleep(interval)
+        except asyncio.CancelledError:
+            break
+
+    if sess and not sess.closed:
+        await sess.close()
+
+
 async def price_update_loop(trader_scorer: TraderScorer, market_data: MarketData):
     logger.info("Signal price tracker started (every 5 min)")
     while True:
@@ -581,6 +656,20 @@ async def main():
     if halted:
         logger.warning("  *** TRADING IS HALTED: %s — send /resume to enable ***",
                        await db.get_state("halt_reason", ""))
+
+    # A host that sleeps is the single most dangerous deployment shape for this bot:
+    # while it is down nothing stop-losses an open position.
+    if os.getenv("PORT") and settings.KEEPALIVE_INTERVAL_SECONDS > 0:
+        if settings.KEEPALIVE_URL:
+            logger.info("  Keepalive: self-pinging %s every %.0fs",
+                        settings.KEEPALIVE_URL, settings.KEEPALIVE_INTERVAL_SECONDS)
+        else:
+            logger.warning(
+                "  *** NO KEEPALIVE URL. On a free web service this instance will sleep "
+                "after ~15 min with no traffic, the websocket will drop and OPEN POSITIONS "
+                "WILL NOT BE STOP-LOSSED. Set KEEPALIVE_URL (or RENDER_EXTERNAL_URL) and/or "
+                "point an external uptime pinger at /health. ***"
+            )
     logger.info("-------------------------------------------")
 
     # ---- Telegram ----
@@ -638,6 +727,7 @@ async def main():
         asyncio.create_task(reconcile_loop(engine, bot), name="reconciler"),
         asyncio.create_task(gas_keeper_loop(solana_trader, bot, db), name="gas_keeper"),
         asyncio.create_task(daily_recap_loop(bot), name="daily_recap"),
+        asyncio.create_task(keepalive_loop(bot), name="keepalive"),
     ]
 
     # Surface a crashed background task instead of letting it die silently.

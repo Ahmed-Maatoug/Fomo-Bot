@@ -220,5 +220,13 @@ services:
       - key: PRIORITY_FEE_CAP_LAMPORTS
         value: "25000"
 
+      # Self-ping to prevent a free web service sleeping. Asleep, nothing
+      # stop-losses an open position. Render sets RENDER_EXTERNAL_URL itself.
+      - key: KEEPALIVE_INTERVAL_SECONDS
+        value: "600"
+      - key: UNVERIFIED_MIN_WHALE_USD
+        value: "5000"
+      - key: RESOLVE_AFTER_SIGHTINGS
+        value: "3"
       - key: LOG_LEVEL
         value: INFO

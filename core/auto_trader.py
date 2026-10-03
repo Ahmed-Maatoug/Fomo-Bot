@@ -97,6 +97,7 @@ class AutoTrader:
         self._resolutions_today = 0
         self._resolution_day = None
         self._resolved_cache = {}          # handle -> trader dict or None (unqualified)
+        self._handle_sightings = {}        # handle -> qualifying buys seen (resolver priority)
 
     def _headers(self):
         return {"Authorization": f"Bearer {FOMO_API_KEY}", "Accept": "application/json"}
@@ -355,6 +356,10 @@ class AutoTrader:
                 self._known_trades = dict(keep)
         if len(self._traded_tokens) > MAX_TRADED_TOKENS:
             self._traded_tokens = {k: v for k, v in self._traded_tokens.items() if v > cutoff}
+        if len(self._handle_sightings) > 5_000:
+            self._handle_sightings = dict(
+                sorted(self._handle_sightings.items(), key=lambda kv: -kv[1])[:1_000]
+            )
         if len(self._seen_alerts) > 10_000:
             self._seen_alerts = {k: v for k, v in self._seen_alerts.items() if v > cutoff}
         for mint in list(self._token_recent_buyers.keys()):
@@ -563,9 +568,13 @@ class AutoTrader:
                 self._note_skip("whale_size_too_small")
                 continue
 
+            self._handle_sightings[handle] = self._handle_sightings.get(handle, 0) + 1
             trader = await self._trader_for(handle)
             if not trader:
                 self._note_skip("trader_unverified")
+                continue
+            if trader.get("unverified") and usd < settings.UNVERIFIED_MIN_WHALE_USD:
+                self._note_skip("unverified_below_conviction_floor")
                 continue
 
             candidates.append({
@@ -686,6 +695,14 @@ class AutoTrader:
         if not settings.RESOLVE_UNKNOWN_TRADERS:
             return None
 
+        # Spend the budget on traders who keep showing up, not the first stranger of the
+        # day. A handle that produces repeated qualifying buys is worth 2,500 credits;
+        # one we may never see again is not.
+        sightings = self._handle_sightings.get(handle, 0)
+        if sightings < settings.RESOLVE_AFTER_SIGHTINGS:
+            self._note_skip("awaiting_repeat_sightings")
+            return None
+
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         if self._resolution_day != today:
             self._resolution_day = today
@@ -764,8 +781,9 @@ class AutoTrader:
             return trader
 
         if settings.ALLOW_UNVERIFIED_TRADERS:
-            # Explicitly opt-in: trade on signal strength with no skill filter. Scored at
-            # the floor so sizing stays at its smallest tier.
+            # Opt-in: trade on signal strength with no skill filter. Scored at the floor so
+            # sizing lands in its smallest tier, and the caller additionally enforces
+            # UNVERIFIED_MIN_WHALE_USD before this is used.
             return {
                 "handle": handle,
                 "display_name": handle,
@@ -776,6 +794,7 @@ class AutoTrader:
                 "score": float(settings.MIN_TRUST_SCORE_TO_COPY),
                 "roi_pct": 0.0,
                 "window": "unverified",
+                "unverified": True,
             }
         return None
 
@@ -976,8 +995,12 @@ class AutoTrader:
             if usd < settings.MIN_WHALE_COST_BASIS_USD:
                 return
 
+            self._handle_sightings[handle] = self._handle_sightings.get(handle, 0) + 1
             trader = await self._trader_for(handle)
             if not trader:
+                return
+            if trader.get("unverified") and usd < settings.UNVERIFIED_MIN_WHALE_USD:
+                self._note_skip("unverified_below_conviction_floor")
                 return
 
             age = self._alert_age_seconds(alert) or 0.0
@@ -1232,5 +1255,7 @@ class AutoTrader:
             "alert_rest_polls": self._alert_polls,
             "credits_today": f"{self._credits_spent}/{settings.DAILY_CREDIT_BUDGET}",
             "traders_resolved_cached": len(self._resolved_cache),
+            "handles_seen": len(self._handle_sightings),
+            "allow_unverified": settings.ALLOW_UNVERIFIED_TRADERS,
             "resolutions_today": f"{self._resolutions_today}/{settings.MAX_TRADER_RESOLUTIONS_PER_DAY}",
         }
