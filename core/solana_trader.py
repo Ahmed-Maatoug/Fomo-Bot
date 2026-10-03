@@ -126,6 +126,7 @@ class SolanaLiveTrader:
         self._session = None
         self._rent_cache = {}
         self._decimals_cache = {}
+        self._last_swap_error = None
         self._last_gas_topup_ts = 0.0
         self._last_reclaim_ts = 0.0
         self._rpc_cooldown = {}      # endpoint -> monotonic ts until which to skip it
@@ -576,12 +577,21 @@ class SolanaLiveTrader:
                     if resp.status == 200:
                         data = await resp.json()
                         if data.get("swapTransaction"):
+                            self._last_swap_error = None
                             return data
+                        self._last_swap_error = (
+                            f"200 but no swapTransaction from {base_url.split('/')[2]}")
                     else:
-                        body = (await resp.text())[:200]
-                        logger.debug("Jupiter swap HTTP %d from %s: %s", resp.status, base_url, body)
+                        body = (await resp.text())[:160]
+                        # WARNING, not debug. "Failed to build Jupiter swap transaction"
+                        # with the cause logged below the production log level is how
+                        # three separate blockers each cost a day to find.
+                        self._last_swap_error = (
+                            f"HTTP {resp.status} from {base_url.split('/')[2]}: {body}")
+                        logger.warning("Jupiter swap build failed: %s", self._last_swap_error)
             except Exception as e:
-                logger.debug("Jupiter swap build error on %s: %s", base_url, e)
+                self._last_swap_error = f"{type(e).__name__} on {base_url.split('/')[2]}: {e}"
+                logger.warning("Jupiter swap build error: %s", self._last_swap_error)
         return None
 
     # ──────────────────────────────────────────────
@@ -781,7 +791,10 @@ class SolanaLiveTrader:
 
             swap = await self._build_swap_tx(quote, owner, urgent=urgent)
             if not swap:
-                return {"success": False, "error": "Failed to build Jupiter swap transaction"}
+                # Carry the actual reason through to Telegram instead of a generic string.
+                return {"success": False,
+                        "error": ("Failed to build Jupiter swap transaction — "
+                                  f"{getattr(self, '_last_swap_error', None) or 'no detail'}")}
 
             try:
                 raw_tx = base64.b64decode(swap["swapTransaction"])
