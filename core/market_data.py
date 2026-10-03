@@ -247,6 +247,30 @@ class MarketData:
             logger.debug("quote-price fallback failed for %s: %s", mint[:12], e)
             return None
 
+    async def _dexscreener_pairs(self, mint: str, chain: str) -> list[dict]:
+        session = await self._get_session()
+        pairs = []
+        try:
+            async with session.get(
+                f"{DEXSCREENER_TOKENS}{mint}", timeout=aiohttp.ClientTimeout(total=8)
+            ) as r:
+                if r.status == 200:
+                    pairs = ((await r.json()) or {}).get("pairs") or []
+        except Exception as e:
+            logger.debug("DexScreener token query error for %s: %s", mint[:10], e)
+
+        if not pairs:
+            try:
+                async with session.get(
+                    DEXSCREENER_SEARCH, params={"q": mint}, timeout=aiohttp.ClientTimeout(total=6)
+                ) as r:
+                    if r.status == 200:
+                        pairs = ((await r.json()) or {}).get("pairs") or []
+            except Exception:
+                pass
+
+        return [p for p in pairs if p.get("chainId") == chain]
+
     async def _dexscreener_price(self, mint: str, chain: str) -> dict | None:
         """
         Robust DexScreener read.

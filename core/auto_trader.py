@@ -94,6 +94,7 @@ class AutoTrader:
         # is invisible and a top-N display hides the rest. This counts every buy at every
         # stage, which is the only way to see which gate is actually binding.
         self._funnel = {}
+        self._copy_exception_alerted = False
         # The free plan allows 20 requests/minute per key. Credits (a monthly budget) and
         # this rate limit are separate constraints; only the former was being respected.
         self._fomo_call_times = []
@@ -1487,7 +1488,10 @@ class AutoTrader:
             )
             if not ok:
                 logger.info("SKIP %s: %s", symbol, reason)
-                self._note_skip(reason.split("(")[0].strip()[:40])
+                # reason has no guaranteed shape; a None here would raise inside the
+                # handler and be swallowed by the catch-all, hiding the real rejection.
+                self._note_skip(str(reason or "risk_gate").split("(")[0].strip()[:40]
+                                or "risk_gate")
                 return None
 
             # 8. Record provenance
@@ -1566,7 +1570,29 @@ class AutoTrader:
             }
 
         except Exception as e:
+            # Record it as a skip REASON, not just a log line. A deterministic throw here
+            # killed 47 consecutive signals while the diagnostic reported nothing at all,
+            # because only explicit _note_skip calls were ever counted.
+            detail = f"EXCEPTION {type(e).__name__}: {str(e)[:70]}"
+            self._note_skip(detail)
             logger.error("Copy trade error for %s: %s", token_addr[:12], e, exc_info=True)
+
+            # The first one is worth waking the operator for: if the final step throws
+            # once it will throw every time, and every signal is being lost meanwhile.
+            if not self._copy_exception_alerted:
+                self._copy_exception_alerted = True
+                if self._notify_fn:
+                    try:
+                        await self._notify_fn({
+                            "action": "COPY_FAILURE",
+                            "token_symbol": symbol if "symbol" in dir() else token_addr[:10],
+                            "details": (
+                                f"The copy step threw and every signal is being lost.\n\n"
+                                f"<code>{type(e).__name__}: {str(e)[:300]}</code>"
+                            ),
+                        })
+                    except Exception:
+                        pass
             return None
 
     # ──────────────────────────────────────────────

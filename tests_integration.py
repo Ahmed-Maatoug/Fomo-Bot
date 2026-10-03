@@ -865,6 +865,50 @@ async def test_price_survives_a_throttled_jupiter_price_api():
           await md._jupiter_quote_price("MINT_X") is None)
 
 
+async def test_market_data_surface_is_intact():
+    """
+    A patch that replaced a slice of market_data.py between two anchors silently DELETED
+    _dexscreener_pairs, which sat between them. Every DexScreener price call then raised
+    AttributeError, get_token_price propagated it, and _copy_trade's catch-all swallowed
+    it — so 47 consecutive signals were lost with no skip reason, no price-source counts,
+    and no trade. The code imported and compiled perfectly.
+
+    Compiling is not the same as being whole. This asserts the methods the trading path
+    depends on actually exist, and that pricing does not raise.
+    """
+    print("\n[20] market_data must still have every method the trading path calls")
+    from core.market_data import MarketData
+
+    required = [
+        "get_token_price", "get_sol_price_usd", "get_token_info",
+        "_jupiter_price", "_jupiter_quote_price",
+        "_dexscreener_price", "_dexscreener_pairs", "_merge", "_get_session",
+    ]
+    missing = [m for m in required if not hasattr(MarketData, m)]
+    check("every method the trading path calls exists", not missing,
+          f"MISSING: {missing}" if missing else "all present")
+
+    # The failure was a raise, not a None, and a raise is what hid it. Pricing must
+    # degrade to None rather than throw, whatever the upstreams do.
+    md = MarketData()
+    class DeadSession:
+        closed = False
+        def get(self, *a, **k):
+            raise RuntimeError("upstream down")
+        async def close(self):
+            pass
+    md.session = DeadSession()
+    try:
+        out = await md.get_token_price("SOME_MINT", "solana", require_consensus=True,
+                                       use_cache=False)
+        raised = None
+    except Exception as e:
+        out, raised = None, e
+    check("a dead upstream returns None instead of raising", raised is None,
+          f"raised {type(raised).__name__}: {raised}" if raised else "returned cleanly")
+    check("...and that result is simply no price", out is None)
+
+
 async def main():
     print("=" * 78)
     print("FOMO BOT — INTEGRATION TESTS (PAPER mode, throwaway DB, no network)")
@@ -882,7 +926,8 @@ async def main():
               test_every_quality_tier_can_actually_trade,
               test_open_socket_is_not_proof_of_a_working_feed,
               test_one_missing_source_must_not_block_every_entry,
-              test_price_survives_a_throttled_jupiter_price_api):
+              test_price_survives_a_throttled_jupiter_price_api,
+              test_market_data_surface_is_intact):
         try:
             await t()
         except Exception as e:

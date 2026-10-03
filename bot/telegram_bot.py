@@ -75,6 +75,14 @@ class TelegramControlBot:
             details = event.get("details", "")
 
             if action == "TRADE_OPENED":
+                if event.get("action") == "COPY_FAILURE":
+                    await self.notify_admin(
+                        "\U0001F6A8 <b>Copy step is failing</b>\n\n"
+                        f"{event.get('details', '')}\n\n"
+                        "<i>Every signal is being lost until this is fixed.</i>"
+                    )
+                    return
+
                 is_live = bool(event.get("tx_hash") or settings.TRADING_MODE == "LIVE")
                 price = event.get("entry_price", 0)
                 size = event.get("position_size", 0)
