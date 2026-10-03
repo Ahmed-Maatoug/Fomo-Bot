@@ -909,6 +909,80 @@ async def test_market_data_surface_is_intact():
     check("...and that result is simply no price", out is None)
 
 
+async def test_an_rpc_error_body_must_not_end_the_failover():
+    """
+    REGRESSION from a live refusal: "Could not read USDC balance (all RPCs failed) —
+    refusing to size a trade against an unknown balance". The refusal was right and the
+    $7.59 was returned, but the read should never have failed.
+
+    Measured against the live wallet on 2026-10-03:
+        api.mainnet-beta.solana.com   USDC $77.60
+        solana-rpc.publicnode.com     JSON-RPC error -32602 (no mint filter support)
+        api.mainnet.solana.com        USDC $77.60
+
+    _rpc returned on the first HTTP 200 regardless of the body, so once endpoint #1 was
+    in its 429 cooldown, #2's error body ended the chain and #3 — which answers
+    correctly — was never tried. The error was then written to the read cache.
+
+    An HTTP 200 carrying a JSON-RPC error is a failed call.
+    """
+    print("\n[21] A JSON-RPC error body must fail over, not end the chain")
+    from core.solana_trader import SolanaLiveTrader
+
+    st = SolanaLiveTrader()
+    calls = []
+
+    class FakeResp:
+        def __init__(self, payload):
+            self.status = 200
+            self._p = payload
+        async def json(self):
+            return self._p
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *a):
+            return False
+
+    class FakeSession:
+        closed = False
+        def post(self, url, **kw):
+            calls.append(url)
+            # The middle endpoint answers 200 with an error body.
+            if "publicnode" in url or len(calls) == 1:
+                return FakeResp({"error": {"code": -32602, "message": "unsupported"}})
+            return FakeResp({"result": {"value": 42}})
+
+    st._session = FakeSession()
+    st.rpc_urls = ["https://broken-one.example", "https://publicnode.example",
+                   "https://good.example"]
+    st._read_cache.clear()
+
+    out = await st._rpc("getTokenAccountsByOwner", ["x"])
+    check("the failover continues past an error body",
+          len(calls) == 3, f"tried {len(calls)} endpoint(s): {calls}")
+    check("...and returns the GOOD endpoint's result",
+          isinstance(out, dict) and out.get("result", {}).get("value") == 42,
+          str(out)[:70])
+    check("an error response is never cached",
+          not any("error" in str(v[1]) for v in st._read_cache.values()),
+          f"cache={ {k: v[1] for k, v in st._read_cache.items()} }")
+
+    # When EVERY endpoint errors, the caller still sees the error - but as a failure,
+    # never as a zero balance. A false zero is what wiped the book once before.
+    calls.clear()
+    st._read_cache.clear()
+    class AllBad(FakeSession):
+        def post(self, url, **kw):
+            calls.append(url)
+            return FakeResp({"error": {"code": -32602, "message": "unsupported"}})
+    st._session = AllBad()
+    out2 = await st._rpc("getTokenAccountsByOwner", ["x"])
+    check("every endpoint is tried before giving up", len(calls) == 3, str(len(calls)))
+    check("the error is surfaced, not swallowed as success",
+          isinstance(out2, dict) and out2.get("error") is not None, str(out2)[:60])
+    check("and nothing was cached", not st._read_cache)
+
+
 async def main():
     print("=" * 78)
     print("FOMO BOT — INTEGRATION TESTS (PAPER mode, throwaway DB, no network)")
@@ -927,7 +1001,8 @@ async def main():
               test_open_socket_is_not_proof_of_a_working_feed,
               test_one_missing_source_must_not_block_every_entry,
               test_price_survives_a_throttled_jupiter_price_api,
-              test_market_data_surface_is_intact):
+              test_market_data_surface_is_intact,
+              test_an_rpc_error_body_must_not_end_the_failover):
         try:
             await t()
         except Exception as e:

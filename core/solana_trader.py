@@ -50,10 +50,14 @@ TOKEN_PROGRAM = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
 TOKEN_2022_PROGRAM = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
 ATA_PROGRAM = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
 
+# Order matters: the first two are verified 2026-10-03 to serve getTokenAccountsByOwner
+# with a mint filter, which is how the USDC balance is read. publicnode answers getBalance
+# correctly but returns JSON-RPC error -32602 for that token query, so it sits last and is
+# only reached when the others are unavailable.
 DEFAULT_RPCS = [
     "https://api.mainnet-beta.solana.com",
-    "https://solana-rpc.publicnode.com",
     "https://api.mainnet.solana.com",
+    "https://solana-rpc.publicnode.com",
 ]
 
 # Once an endpoint 429s, stop hammering it for this long. Render's shared egress IPs are
@@ -172,6 +176,7 @@ class SolanaLiveTrader:
         session = await self._get_session()
         payload = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
         last_err = None
+        last_error_body = None
         skipped_cooling = 0
 
         for endpoint in self.rpc_urls:
@@ -192,6 +197,20 @@ class SolanaLiveTrader:
                         last_err = f"HTTP {resp.status} from {endpoint[:34]}"
                         continue
                     data = await resp.json()
+
+                    # An HTTP 200 carrying a JSON-RPC error is a FAILED call, and
+                    # returning it here stopped the failover dead. Measured: when
+                    # endpoint #1 was in its 429 cooldown, #2 answered 200 with error
+                    # -32602 (it does not support getTokenAccountsByOwner with a mint
+                    # filter), _rpc returned that, and #3 — which answers correctly —
+                    # was never tried. The balance read "failed", a live buy was
+                    # refused, and the error was cached on top.
+                    if isinstance(data, dict) and data.get("error") is not None:
+                        last_err = (f"{endpoint[:34]}: rpc error "
+                                    f"{str(data.get('error'))[:60]}")
+                        last_error_body = data
+                        continue
+
                     if cacheable and key:
                         if len(self._read_cache) > 500:
                             self._read_cache.clear()
@@ -209,7 +228,10 @@ class SolanaLiveTrader:
             )
         elif last_err:
             logger.warning("All RPCs failed for %s (%s)", method, last_err)
-        return None
+
+        # Every endpoint has now been tried. Hand back the last error body if there was
+        # one, so callers that inspect "error" still see it — but never cache it.
+        return last_error_body
 
     async def get_min_rent(self, space: int) -> int:
         """Rent-exempt minimum for an account of `space` bytes (cached)."""
