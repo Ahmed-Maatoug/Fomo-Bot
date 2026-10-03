@@ -983,6 +983,68 @@ async def test_an_rpc_error_body_must_not_end_the_failover():
     check("and nothing was cached", not st._read_cache)
 
 
+async def test_all_rpcs_cooling_must_not_mean_going_blind():
+    """
+    REGRESSION from two live buys lost in one evening, both to:
+    "Could not read USDC balance (all RPCs failed) - refusing to size a trade against an
+    unknown balance".
+
+    Refusing to spend against an unknown balance is correct and stays. The fault was
+    giving up without trying: when every endpoint sat inside its 429 cooldown, _rpc
+    returned None having sent no request at all. Three public endpoints on one shared
+    Render IP get throttled together, so the bot went deliberately blind for up to 30s
+    and threw away whatever signal arrived in that window.
+
+    A nearly-expired 429 is still worth one attempt: the worst case is another 429, which
+    is the state we are already in.
+    """
+    print("\n[22] Every RPC cooling down must not mean sending nothing")
+    from core.solana_trader import SolanaLiveTrader
+    import time as _t
+
+    st = SolanaLiveTrader()
+    sent = []
+
+    class FakeResp:
+        status = 200
+        async def json(self): return {"result": {"value": 7}}
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+
+    class FakeSession:
+        closed = False
+        def post(self, url, **kw):
+            sent.append(url)
+            return FakeResp()
+
+    st._session = FakeSession()
+    st.rpc_urls = ["https://a.example", "https://b.example", "https://c.example"]
+
+    # Every endpoint cooling, with c expiring soonest.
+    now = _t.monotonic()
+    st._rpc_cooldown = {"https://a.example": now + 300,
+                        "https://b.example": now + 200,
+                        "https://c.example": now + 100}
+    st._read_cache.clear()
+
+    out = await st._rpc("getBalance", ["w"])
+    check("a request is still sent when everything is cooling", len(sent) >= 1,
+          f"sent {len(sent)}")
+    check("...to the endpoint whose cooldown expires soonest",
+          sent and sent[0] == "https://c.example", sent[0] if sent else "none")
+    check("...and the read succeeds instead of returning None",
+          isinstance(out, dict) and out.get("result", {}).get("value") == 7, str(out)[:50])
+
+    # Normal operation must be unchanged: a healthy endpoint is used, cooling ones skipped.
+    sent.clear()
+    st._read_cache.clear()
+    st._rpc_cooldown = {"https://a.example": now + 300}
+    out2 = await st._rpc("getBalance", ["w2"])
+    check("a cooling endpoint is still skipped when a healthy one exists",
+          sent and sent[0] == "https://b.example", sent[0] if sent else "none")
+    check("and that read succeeds too", isinstance(out2, dict))
+
+
 async def main():
     print("=" * 78)
     print("FOMO BOT — INTEGRATION TESTS (PAPER mode, throwaway DB, no network)")
@@ -1002,7 +1064,8 @@ async def main():
               test_one_missing_source_must_not_block_every_entry,
               test_price_survives_a_throttled_jupiter_price_api,
               test_market_data_surface_is_intact,
-              test_an_rpc_error_body_must_not_end_the_failover):
+              test_an_rpc_error_body_must_not_end_the_failover,
+              test_all_rpcs_cooling_must_not_mean_going_blind):
         try:
             await t()
         except Exception as e:

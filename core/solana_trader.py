@@ -179,8 +179,18 @@ class SolanaLiveTrader:
         last_error_body = None
         skipped_cooling = 0
 
+        # If every endpoint is cooling down, trying none of them guarantees failure.
+        # Attempt the one whose cooldown expires soonest anyway: the downside is another
+        # 429 (the state we are already in), the upside is a read that succeeds.
+        all_cooling = all(self._rpc_cooldown.get(e, 0) > now for e in self.rpc_urls)
+        forced = (min(self.rpc_urls, key=lambda e: self._rpc_cooldown.get(e, 0))
+                  if all_cooling and self.rpc_urls else None)
+        if forced:
+            logger.info("Every RPC is cooling down; trying %s anyway for %s",
+                        forced[:34], method)
+
         for endpoint in self.rpc_urls:
-            if self._rpc_cooldown.get(endpoint, 0) > now:
+            if endpoint != forced and self._rpc_cooldown.get(endpoint, 0) > now:
                 skipped_cooling += 1
                 continue
             try:
@@ -865,12 +875,30 @@ class SolanaLiveTrader:
                         "gas_blocked": True}
 
         # 2. Choose the funding asset
-        usdc_bal = await self.get_usdc_balance(owner)
+        #
+        # Read the balance with retries. Refusing to spend against an unknown balance is
+        # right, but giving up after ONE attempt threw away live signals every time the
+        # public RPCs were briefly throttled — twice in one evening. A signal stays valid
+        # for MAX_SIGNAL_AGE_SECONDS, so a few seconds of retry is nearly free.
+        usdc_bal = None
+        for attempt, delay in enumerate((0.0, 2.0, 5.0), start=1):
+            if delay:
+                await asyncio.sleep(delay)
+            usdc_bal = await self.get_usdc_balance(owner)
+            if usdc_bal is not None:
+                if attempt > 1:
+                    logger.info("USDC balance read recovered on attempt %d: $%.2f",
+                                attempt, usdc_bal)
+                break
+            logger.warning("USDC balance read failed (attempt %d/3) for %s", attempt,
+                           token_mint[:12])
+
         if usdc_bal is None:
             # Never guess at the balance before spending real money.
             return {"success": False,
-                    "error": "Could not read USDC balance (all RPCs failed) — refusing to "
-                             "size a trade against an unknown balance"}
+                    "error": "Could not read USDC balance (all RPCs failed after 3 "
+                             "attempts) — refusing to size a trade against an unknown "
+                             "balance. Set SOLANA_RPC_URL to a dedicated endpoint."}
         sol_bal_lamports = gas.get("spendable_lamports", 0)
 
         if usdc_bal >= max(1.0, amount_usd * 0.5):
