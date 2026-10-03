@@ -477,9 +477,11 @@ async def trade_watchdog_loop(auto_trader: AutoTrader, bot: TelegramControlBot,
 
             st = auto_trader.get_stats()
             try:
-                copyable = await auto_trader.copyable_traders(limit=5)
+                copyable_all = await auto_trader.copyable_traders(limit=0)
+                copyable = copyable_all[:5]          # shown
+                copyable_n = len(copyable_all)       # reported
             except Exception:
-                copyable = []
+                copyable, copyable_n = [], 0
 
             skips = st.get("skip_totals") or {}
             top = list(skips.items())[:6]
@@ -492,11 +494,11 @@ async def trade_watchdog_loop(auto_trader: AutoTrader, bot: TelegramControlBot,
             elif st.get("alerts_seen", 0) == 0:
                 verdict = ("NO alerts have arrived. The feed is the problem, not the "
                            "filters - check the websocket and FOMO_API_KEY.")
-            elif st.get("elite_traders", 0) == 0 and not copyable:
+            elif st.get("elite_traders", 0) == 0 and not copyable_n:
                 verdict = ("Leaderboard is EMPTY and the scout has nobody scored, so "
                            "every signal looks untrusted. Check LEADERBOARD_WINDOWS "
                            "is 24h,7d,30d,all.")
-            elif not copyable and st.get("elite_traders", 0) > 0:
+            elif not copyable_n and st.get("elite_traders", 0) > 0:
                 verdict = ("Leaderboard is loaded but no trader in the feed clears the "
                            "bar yet. This is supply, not a bug: expect roughly 1-3 "
                            "copyable buys per hour.")
@@ -526,7 +528,7 @@ async def trade_watchdog_loop(auto_trader: AutoTrader, bot: TelegramControlBot,
                 f" - {st.get('alerts_seen', 0)} alerts seen",
                 f"Leaderboard traders: {st.get('elite_traders', 0)}",
                 f"Scout: {st.get('scout_closes_observed', 0)} closes observed, "
-                f"{len(copyable)} copyable",
+                f"{copyable_n} copyable",
             ]
             for t in copyable:
                 lines.append(f"  @{t['handle'][:18]} score {t['score']:.0f}")

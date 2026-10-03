@@ -216,8 +216,19 @@ class AutoTrader:
 
                     wallets = t.get("wallets") if isinstance(t.get("wallets"), dict) else {}
                     existing = all_traders.get(handle)
-                    if existing and existing["score"] >= score:
-                        continue
+                    if existing:
+                        # Prefer the record with the most PROOF behind it, not the one
+                        # that flatters the trader. Keeping the highest score meant a
+                        # lucky 24h run outranked a proven all-time record, which is
+                        # backwards: we are copying people because they keep winning,
+                        # not because they won yesterday.
+                        proof_new = settings.LEADERBOARD_WINDOW_PROOF.get(window, 0)
+                        proof_old = settings.LEADERBOARD_WINDOW_PROOF.get(
+                            existing.get("window", ""), 0)
+                        if proof_old > proof_new:
+                            continue
+                        if proof_old == proof_new and existing["score"] >= score:
+                            continue
 
                     all_traders[handle] = {
                         "handle": handle,
@@ -1500,6 +1511,10 @@ class AutoTrader:
     #  Stats
     # ──────────────────────────────────────────────
 
+    async def copyable_trader_count(self) -> int:
+        """How many traders we may copy right now. The honest total, not a display slice."""
+        return len(await self.copyable_traders(limit=0))
+
     async def copyable_traders(self, limit: int = 8) -> list[dict]:
         """
         Who the bot is allowed to copy at this moment, best first.
@@ -1520,7 +1535,9 @@ class AutoTrader:
             if t:
                 out.append(t)
         out.sort(key=lambda t: -t["score"])
-        return out[:limit]
+        # limit=0 means "all of them" — callers that report a COUNT must not be handed a
+        # truncated list, which is how the watchdog came to report 5 when there were ~50.
+        return out if limit <= 0 else out[:limit]
 
     def get_stats(self) -> dict:
         return {

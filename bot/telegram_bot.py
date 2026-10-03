@@ -362,14 +362,15 @@ class TelegramControlBot:
             copyable = []
             if hasattr(self, "auto_trader") and self.auto_trader:
                 try:
-                    copyable = await self.auto_trader.copyable_traders(limit=6)
+                    _all = await self.auto_trader.copyable_traders(limit=0)
+                    copyable, copyable_n = _all[:6], len(_all)
                 except Exception:
-                    copyable = []
+                    copyable, copyable_n = [], 0
 
             msg += (
                 f"\n<b>Trader scout:</b>\n"
                 f"Closes observed: {auto_stats.get('scout_closes_observed', 0)}\n"
-                f"Copyable now: <b>{len(copyable)}</b>\n"
+                f"Copyable now: <b>{copyable_n}</b>\n"
             )
             for t in copyable:
                 msg += (f"  @{t['handle'][:18]} score {t['score']:.0f} "

@@ -218,9 +218,19 @@ WS_FRESH_TIMEOUT_SECONDS = _f("WS_FRESH_TIMEOUT_SECONDS", "600")  # then require
 
 # Which leaderboard windows to fetch, and how often. Each window is a separate 250-credit
 # call, so 2 windows every 12h ≈ 1,000 credits/day.
+# Proven records only. The API accepts 24h, 7d, 30d, all.
+#
+# 24h is deliberately absent: measured 2026-10-03 it contributed 23 quality handles and
+# covered 0 of 90 Solana buy alerts, so it paid 250 credits a refresh to surface exactly
+# the daily-hot-hand traders we do not want to copy. A trader worth following shows up on
+# the longer windows too.
 LEADERBOARD_WINDOWS = [
-    w.strip() for w in os.getenv("LEADERBOARD_WINDOWS", "24h,7d,30d,all").split(",") if w.strip()
+    w.strip() for w in os.getenv("LEADERBOARD_WINDOWS", "7d,30d,all").split(",") if w.strip()
 ]
+
+# How much proof a window represents, used to break ties when one trader ranks on several.
+# A long record beats a short one even when the short one scores better.
+LEADERBOARD_WINDOW_PROOF = {"24h": 1, "7d": 2, "30d": 3, "all": 4}
 
 # Only 8% of traders appearing in the alerts feed are on any leaderboard (measured), so
 # requiring leaderboard membership rejects ~92% of live signals. When we see a qualifying
