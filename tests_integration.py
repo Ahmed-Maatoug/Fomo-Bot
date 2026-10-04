@@ -1294,6 +1294,72 @@ async def test_a_throttled_quote_is_not_an_unroutable_token():
           bool(st._last_quote_error), "must never be empty after a failure")
 
 
+async def test_tp1_then_stop_must_not_lose_money():
+    """
+    Operator's objection, and a correct one: if TP1 banks a slice and the stop then moves
+    to "breakeven", a position that falls back and stops out could still finish NEGATIVE
+    once costs are paid.
+
+    Measured on real Jupiter quotes: slippage 0.25%/side, gas $0.0036/tx, and a $0.179
+    REFUNDABLE token-account rent per new mint. The rent dominates — 3.6% of a $5 position,
+    far larger than slippage or gas.
+
+        stop at entry (+0%)  -> +2.1% of position
+        stop at +2%          -> +3.7%
+
+    A stop at exactly entry is not breakeven: the remainder still pays exit slippage and
+    gas, and the entry slippage is already sunk. The first tier therefore locks at +2%,
+    enough for the remainder to cover its own exit.
+    """
+    print("\n[26] TP1 then a stop-out must still be profitable")
+    first_trigger, first_bank, first_lock = settings.TP_LADDER[0]
+
+    check("the first tier's stop sits ABOVE entry, not at it", first_lock > 0,
+          f"+{first_lock:.1f}% — a stop at entry does not cover exit costs")
+
+    # Round-trip costs measured live; the lock must clear them with room to spare.
+    SLIP_PER_SIDE, GAS_USD, SOL_PX = 0.25, 0.0036, 120.0
+    round_trip_pct = SLIP_PER_SIDE * 2
+    check("...by more than the round-trip slippage it must cover",
+          first_lock > round_trip_pct,
+          f"+{first_lock:.1f}% vs {round_trip_pct:.2f}% round trip")
+
+    db = await fresh_db(balance=100.0)
+    md = FakeMarketData()
+    engine = TradeEngine(db, md)
+    SIZE = 5.0
+    await open_test_position(db, engine, md, size=SIZE, entry=1.0)
+    entry = float((await db.get_open_trades())[0]["entry_price"])
+
+    md.price = entry * (1 + (first_trigger + 1) / 100)
+    await engine.check_and_close_positions()
+    t = (await db.get_open_trades())[0]
+    check("TP1 banked", t["is_scaled_out"] == 1, f"stage={t['is_scaled_out']}")
+
+    sl = float(t["stop_loss_price"])
+    check("the stop is above the entry price", sl > entry,
+          f"SL ${sl:.6f} vs entry ${entry:.6f}")
+
+    # Fall back and stop out.
+    md.price = sl * 0.999
+    closed = await engine.check_and_close_positions()
+    check("it closes on the stop", len(closed) == 1, closed[0]["status"] if closed else "open")
+
+    p = await db.get_portfolio()
+    realised = p["current_balance"] - 100.0
+    check("the whole round trip finishes in PROFIT, not a loss",
+          realised > 0, f"${realised:+.4f} on a ${SIZE:.2f} position")
+
+    # And the refundable rent must be swept promptly, or it eats the edge.
+    rent_usd = 1_488_440 / 1e9 * SOL_PX
+    stranded = rent_usd * settings.RECLAIM_WHEN_EMPTY_ACCOUNTS
+    check("rent is reclaimed before it exceeds a position's worth of value",
+          stranded < settings.MAX_POSITION_SIZE_USD,
+          f"${stranded:.2f} held across {settings.RECLAIM_WHEN_EMPTY_ACCOUNTS} accounts "
+          f"vs ${settings.MAX_POSITION_SIZE_USD:.2f} position")
+    check("auto reclaim is on", settings.AUTO_RECLAIM_RENT)
+
+
 async def main():
     print("=" * 78)
     print("FOMO BOT — INTEGRATION TESTS (PAPER mode, throwaway DB, no network)")
@@ -1318,7 +1384,8 @@ async def main():
               test_all_rpcs_cooling_must_not_mean_going_blind,
               test_a_banked_position_that_stalls_frees_its_slot,
               test_position_turnover_keeps_slots_available,
-              test_a_throttled_quote_is_not_an_unroutable_token):
+              test_a_throttled_quote_is_not_an_unroutable_token,
+              test_tp1_then_stop_must_not_lose_money):
         try:
             await t()
         except Exception as e:

@@ -185,7 +185,16 @@ DEFAULT_TAKE_PROFIT_PCT = _f("DEFAULT_TAKE_PROFIT_PCT", "30")
 #
 # The last tier closes whatever is still open, so a winner cannot sit on a position slot
 # forever.
-_TP_LADDER_DEFAULT = "15:20:0,35:20:10,65:20:35,80:15:55,120:15:85,150:100:115"
+# Note the first tier locks at +2%, not 0%. A stop at exactly entry is NOT breakeven once
+# costs are counted: the remainder still pays exit slippage and gas, and the entry
+# slippage is already sunk. Measured on real quotes (0.25%/side slippage, $0.0036/tx gas,
+# $0.179 refundable token-account rent), the TP1 -> stop path nets:
+#     stop at +0%  -> +2.1% of position
+#     stop at +2%  -> +3.7%
+# and the size below which a stranded rent deposit makes it a LOSS falls from $8.26 to
+# $4.87. The stop is only 2% tighter on a position that has already travelled +15%, so
+# this costs almost nothing in stop-out probability.
+_TP_LADDER_DEFAULT = "15:20:2,35:20:10,65:20:35,80:15:55,120:15:85,150:100:115"
 
 
 def _parse_tp_ladder(raw: str):
@@ -298,7 +307,13 @@ AUTO_RECLAIM_RENT = _b("AUTO_RECLAIM_RENT", "true")
 # that is 3.8% of the trade sitting locked. Reclaim it as soon as enough accounts have
 # accumulated to be worth one transaction, rather than waiting until gas runs dry: the
 # deposit then recycles into the next buy instead of being a permanent leak.
-RECLAIM_WHEN_EMPTY_ACCOUNTS = _i("RECLAIM_WHEN_EMPTY_ACCOUNTS", "8")
+# 3, not 8. Each closed position strands ~$0.179 of refundable rent in a dead token
+# account, which is 3.6% of a $5 position and the single largest cost per trade — far
+# bigger than slippage (0.25%/side) or gas ($0.0036/tx). Waiting for 8 dead accounts left
+# ~$1.29 idle and, worse, turned a profitable TP1 -> breakeven exit into a loss on any
+# position under $8.26. Sweeping costs one transaction, so recovering 3 deposits at once
+# returns ~$0.54 for ~$0.004.
+RECLAIM_WHEN_EMPTY_ACCOUNTS = _i("RECLAIM_WHEN_EMPTY_ACCOUNTS", "3")
 
 # ──────────────────────────────────────────────
 #  Token safety (all fail CLOSED — a failed check blocks the trade)
