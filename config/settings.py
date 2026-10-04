@@ -76,7 +76,22 @@ MAX_OPEN_POSITIONS = _i("MAX_OPEN_POSITIONS", "5")
 # Hard dollar ceiling per position, independent of any percentage maths. This is the
 # backstop that would have prevented the $96 all-in trade: even with a corrupted book
 # balance, no single position can exceed this.
-MAX_POSITION_SIZE_USD = _f("MAX_POSITION_SIZE_USD", "15")
+# Start small and scale deliberately. This is the HARD dollar ceiling on any one
+# position, applied after the tier and conviction multipliers, so it is the single knob
+# that controls "how much can one trade ever risk".
+#
+# Measured on an $88.64 book, 2026-10-04:
+#     $15 (old) -> up to $13.30 on a high-conviction elite signal, 5 slots ~= $44 deployed
+#     $5        -> up to  $5.00,                                   5 slots ~= $25 deployed
+#
+# $5 keeps every quality tier tradeable at normal conviction and only skips the weakest
+# combination (a low-conviction signal from a thin-record trader), which is the one least
+# worth taking anyway. Going to $4 starts blocking the scout tier at normal conviction and
+# chokes supply, which is what made the bot unable to trade at all before.
+#
+# To scale up later, raise this alone — MAX_POSITION_SIZE_PCT already grows the position
+# with the book, this is the ceiling that holds it back on purpose.
+MAX_POSITION_SIZE_USD = _f("MAX_POSITION_SIZE_USD", "5")
 MIN_POSITION_SIZE_USD = _f("MIN_POSITION_SIZE_USD", "2")
 
 # Never deploy more than this share of the book at once.

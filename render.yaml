@@ -85,8 +85,6 @@ services:
         value: "true"
       - key: PAPER_TRADING_BALANCE
         value: "100"
-      - key: MAX_POSITION_SIZE_USD      # hard dollar ceiling per position
-        value: "15"
       - key: MIN_POSITION_SIZE_USD
         value: "2"
       - key: MAX_RISK_PER_TRADE_PCT
