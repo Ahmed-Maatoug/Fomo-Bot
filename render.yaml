@@ -112,8 +112,6 @@ services:
         value: "12"
       - key: TRAIL_DISTANCE_AFTER_TP2_PCT
         value: "25"
-      - key: POSITION_TIMEOUT_HOURS
-        value: "48"
 
       # ---- Safety gates (all fail CLOSED) ----
       - key: MIN_LIQUIDITY_USD

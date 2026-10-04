@@ -1157,6 +1157,56 @@ async def test_a_banked_position_that_stalls_frees_its_slot():
           len(closed) == 0, closed[0]["status"] if closed else "held")
 
 
+async def test_position_turnover_keeps_slots_available():
+    """
+    Capacity is MAX_OPEN_POSITIONS x (24 / max hold hours), and it was the binding
+    constraint on the whole bot:
+
+        48h hold ->  2.5 trades/day   against a feed offering ~48 copyable buys/day
+        12h hold -> 10.0 trades/day
+
+    At 48h every slot was occupied by something that had stopped doing anything, and ~45
+    signals a day were refused for want of a slot. The TP ladder's stale rule arms at TP3,
+    which only 15.8% of trades reach, so it could not fix this alone.
+
+    This asserts the timeout actually fires and frees the slot — in profit or at a loss,
+    because an unmoving position costs the same either way.
+    """
+    print("\n[24] A position must not hold a slot indefinitely")
+    db = await fresh_db(balance=100.0)
+    md = FakeMarketData()
+    engine = TradeEngine(db, md)
+    await open_test_position(db, engine, md, size=10.0, entry=1.0)
+    entry = float((await db.get_open_trades())[0]["entry_price"])
+
+    # Up a little, nowhere near any tier: exactly the case that used to squat for 2 days.
+    md.price = entry * 1.05
+    closed = await engine.check_and_close_positions()
+    check("a fresh position is left alone", len(closed) == 0,
+          closed[0]["status"] if closed else "held")
+
+    old = (datetime.now(timezone.utc)
+           - timedelta(hours=settings.POSITION_TIMEOUT_HOURS + 1)).strftime("%Y-%m-%d %H:%M:%S")
+    async with aiosqlite.connect(db.db_path) as conn:
+        await conn.execute("UPDATE paper_trades SET opened_at = ? WHERE id = 1", (old,))
+        await conn.commit()
+
+    closed = await engine.check_and_close_positions()
+    check(f"past {settings.POSITION_TIMEOUT_HOURS:.0f}h it closes and frees the slot",
+          len(closed) == 1 and closed[0]["status"] == "CLOSED_TIMEOUT",
+          closed[0]["status"] if closed else "still open")
+    check("the slot is available again", len(await db.get_open_trades()) == 0)
+
+    cap = settings.MAX_OPEN_POSITIONS * (24.0 / settings.POSITION_TIMEOUT_HOURS)
+    check("turnover supports a useful number of trades per day", cap >= 8.0,
+          f"{cap:.1f} trades/day at {settings.POSITION_TIMEOUT_HOURS:.0f}h hold "
+          f"x {settings.MAX_OPEN_POSITIONS} slots")
+    check("the stale rule still arms before the global timeout",
+          settings.TP_STALE_HOURS < settings.POSITION_TIMEOUT_HOURS,
+          f"stale {settings.TP_STALE_HOURS:.0f}h < timeout "
+          f"{settings.POSITION_TIMEOUT_HOURS:.0f}h")
+
+
 async def main():
     print("=" * 78)
     print("FOMO BOT — INTEGRATION TESTS (PAPER mode, throwaway DB, no network)")
@@ -1179,7 +1229,8 @@ async def main():
               test_market_data_surface_is_intact,
               test_an_rpc_error_body_must_not_end_the_failover,
               test_all_rpcs_cooling_must_not_mean_going_blind,
-              test_a_banked_position_that_stalls_frees_its_slot):
+              test_a_banked_position_that_stalls_frees_its_slot,
+              test_position_turnover_keeps_slots_available):
         try:
             await t()
         except Exception as e:

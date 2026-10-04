@@ -188,7 +188,25 @@ TRAILING_STOP_DISTANCE_PCT = TRAIL_DISTANCE_AFTER_TP1_PCT
 # raised expectancy from +5.1% to +12.6% per trade.
 # This is now a BACKSTOP: the primary exit is the whale's own sell (MIRROR_WHALE_SELLS),
 # then the ladder, then the trailing stop.
-POSITION_TIMEOUT_HOURS = _f("POSITION_TIMEOUT_HOURS", "48")
+# 12h, not 48h. This is the single biggest control on how many trades the bot can take:
+# with MAX_OPEN_POSITIONS slots, capacity is slots x (24 / hold hours).
+#
+#      48h ->  2.5 trades/day
+#      12h -> 10.0 trades/day
+#       6h -> 20.0 trades/day
+#
+# against a feed offering roughly 48 copyable Solana buys/day. At 48h the bot was its own
+# bottleneck, missing ~45 signals a day because every slot was occupied by a position that
+# had stopped doing anything.
+#
+# The TP ladder's stale rule (TP_STALE_AFTER_TIER) only arms at TP3, which just 15.8% of
+# trades ever reach, so it could not fix this alone — 45% of trades go green, never reach
+# TP3, and used to sit for two days. This is the blunt instrument that catches all of them.
+#
+# The trade-off, stated plainly: this also closes positions that are DOWN but have not hit
+# the stop, realising a loss that might have recovered. For memecoins that is usually the
+# right call, but it is a real cost and not a free win.
+POSITION_TIMEOUT_HOURS = _f("POSITION_TIMEOUT_HOURS", "12")
 
 # ──────────────────────────────────────────────
 #  Killswitches  (these now actually run — see RiskManager.should_take_trade)
