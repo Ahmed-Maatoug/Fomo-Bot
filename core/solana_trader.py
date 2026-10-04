@@ -131,6 +131,8 @@ class SolanaLiveTrader:
         self._rent_cache = {}
         self._decimals_cache = {}
         self._last_swap_error = None
+        self._last_quote_error = None
+        self._last_quote_was_transport = False
         self._last_gas_topup_ts = 0.0
         self._last_reclaim_ts = 0.0
         self._rpc_cooldown = {}      # endpoint -> monotonic ts until which to skip it
@@ -524,6 +526,10 @@ class SolanaLiveTrader:
     async def _get_quote(self, input_mint: str, output_mint: str, amount_raw: int,
                           slippage_bps: int = 250, dynamic_slippage: bool = False) -> dict | None:
         session = await self._get_session()
+        transport_failures = 0
+        no_route_hosts = 0
+        self._last_quote_error = None
+        self._last_quote_was_transport = False
         for base_url in JUPITER_API_URLS:
             url = (
                 f"{base_url}/quote?inputMint={input_mint}&outputMint={output_mint}"
@@ -550,10 +556,47 @@ class SolanaLiveTrader:
                                 continue
                             q["_source"] = base_url
                             return q
+                        # 200 with no outAmount means Jupiter looked and found nothing:
+                        # a genuine routing answer, not a transport failure.
+                        self._last_quote_error = (
+                            f"no route from {base_url.split('/')[2]}")
+                        no_route_hosts += 1
+                    elif resp.status in (429, 503):
+                        transport_failures += 1
+                        self._last_quote_error = (
+                            f"HTTP {resp.status} (rate limited) from "
+                            f"{base_url.split('/')[2]}")
+                        logger.warning("Jupiter quote rate limited by %s",
+                                       base_url.split("/")[2])
                     else:
-                        logger.debug("Jupiter quote HTTP %d from %s", resp.status, base_url)
+                        body = (await resp.text())[:200]
+                        # Jupiter answers routing verdicts with HTTP 400 and an errorCode.
+                        # Those are real answers, not transport failures — retrying a
+                        # token Jupiter says is not tradable just wastes the signal.
+                        routing_verdict = any(
+                            code in body for code in (
+                                "TOKEN_NOT_TRADABLE", "COULD_NOT_FIND_ANY_ROUTE",
+                                "NO_ROUTES_FOUND", "CIRCULAR_ARBITRAGE_IS_DISABLED",
+                            )
+                        )
+                        if routing_verdict:
+                            no_route_hosts += 1
+                            self._last_quote_error = (
+                                f"{base_url.split('/')[2]} says not routable: {body[:90]}")
+                            logger.info("Jupiter: %s", self._last_quote_error)
+                        else:
+                            transport_failures += 1
+                            self._last_quote_error = (
+                                f"HTTP {resp.status} from {base_url.split('/')[2]}: {body[:110]}")
+                            logger.warning("Jupiter quote failed: %s", self._last_quote_error)
             except Exception as e:
-                logger.debug("Jupiter quote error on %s: %s", base_url, e)
+                transport_failures += 1
+                self._last_quote_error = f"{type(e).__name__} on {base_url.split('/')[2]}"
+                logger.warning("Jupiter quote error: %s", self._last_quote_error)
+
+        # Distinguish "this pair cannot be routed" from "we could not ask". Only the first
+        # is a reason to give up on the token.
+        self._last_quote_was_transport = transport_failures > 0 and no_route_hosts == 0
         return None
 
     async def _build_swap_tx(self, quote_resp: dict, user_pubkey: str,
@@ -802,8 +845,24 @@ class SolanaLiveTrader:
         for urgent in (False, True):
             quote = await self._get_quote(input_mint, output_mint, raw_amount, slippage_bps,
                                            dynamic_slippage=True)
+            if not quote and getattr(self, "_last_quote_was_transport", False):
+                # Nobody could be ASKED, which is not the same as no route existing.
+                # Observed live: a token with 3 routes and $844k of liquidity reported as
+                # unroutable because both hosts were throttled at that instant.
+                logger.warning("Jupiter quote unreachable (%s) — retrying once",
+                               self._last_quote_error)
+                await asyncio.sleep(3.0)
+                quote = await self._get_quote(input_mint, token_mint, raw_amount,
+                                              slippage_bps, dynamic_slippage=True)
+
             if not quote:
-                return {"success": False, "error": "No Jupiter route / liquidity for this pair"}
+                detail = getattr(self, "_last_quote_error", None) or "no detail"
+                if getattr(self, "_last_quote_was_transport", False):
+                    msg = (f"Could not reach Jupiter to quote this pair ({detail}). "
+                           "The token is probably fine — this is throttling.")
+                else:
+                    msg = f"No Jupiter route / liquidity for this pair ({detail})"
+                return {"success": False, "error": msg}
 
             swap = await self._build_swap_tx(quote, owner, urgent=urgent)
             if not swap:

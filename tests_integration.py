@@ -1232,6 +1232,68 @@ async def test_position_turnover_keeps_slots_available():
           f"{settings.POSITION_TIMEOUT_HOURS:.0f}h")
 
 
+async def test_a_throttled_quote_is_not_an_unroutable_token():
+    """
+    REGRESSION: the bot reported "No Jupiter route / liquidity for this pair" for HOOKED,
+    a token that at that moment had 3 routes and $844k of liquidity. The message was wrong.
+
+    _get_quote returned None for two unrelated situations and the caller reported both the
+    same way:
+        * the pair genuinely cannot be routed        -> give up, the token is untradeable
+        * every host was throttled or unreachable    -> RETRY, the token is fine
+
+    and the real reason was logged at DEBUG, below the production log level. Same fault as
+    the Jupiter price path, the _copy_trade exception and the swap builder: a failure that
+    did not name itself, so a throttle looked like a dead token.
+    """
+    print("\n[25] A throttled quote must not be reported as an unroutable token")
+    from core.solana_trader import SolanaLiveTrader
+    st = SolanaLiveTrader()
+
+    class Resp:
+        def __init__(self, status, body):
+            self.status, self._b = status, body
+        async def text(self): return self._b
+        async def json(self): return {}
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+
+    def session_returning(status, body):
+        class S:
+            closed = False
+            def get(self, *a, **k): return Resp(status, body)
+        return S()
+
+    # Every host rate limited -> transport, worth retrying.
+    st._session = session_returning(429, "rate limited")
+    await st._get_quote("A", "B", 1_000_000, 250)
+    check("a 429 from every host reads as TRANSPORT, not as no-route",
+          st._last_quote_was_transport is True, str(st._last_quote_error))
+
+    # Jupiter's routing verdict arrives as HTTP 400 with an errorCode. That is a real
+    # answer — retrying a token Jupiter says is untradable just wastes the signal.
+    st._session = session_returning(
+        400, '{"error":"The token X is not tradable","errorCode":"TOKEN_NOT_TRADABLE"}')
+    await st._get_quote("A", "B", 1_000_000, 250)
+    check("TOKEN_NOT_TRADABLE reads as a genuine no-route",
+          st._last_quote_was_transport is False, str(st._last_quote_error))
+
+    st._session = session_returning(
+        400, '{"errorCode":"COULD_NOT_FIND_ANY_ROUTE"}')
+    await st._get_quote("A", "B", 1_000_000, 250)
+    check("COULD_NOT_FIND_ANY_ROUTE reads as a genuine no-route",
+          st._last_quote_was_transport is False, str(st._last_quote_error))
+
+    # A 500 is the infrastructure failing, not a verdict about the token.
+    st._session = session_returning(500, "internal error")
+    await st._get_quote("A", "B", 1_000_000, 250)
+    check("a 5xx reads as TRANSPORT", st._last_quote_was_transport is True,
+          str(st._last_quote_error))
+
+    check("the failure reason is always recorded",
+          bool(st._last_quote_error), "must never be empty after a failure")
+
+
 async def main():
     print("=" * 78)
     print("FOMO BOT — INTEGRATION TESTS (PAPER mode, throwaway DB, no network)")
@@ -1255,7 +1317,8 @@ async def main():
               test_an_rpc_error_body_must_not_end_the_failover,
               test_all_rpcs_cooling_must_not_mean_going_blind,
               test_a_banked_position_that_stalls_frees_its_slot,
-              test_position_turnover_keeps_slots_available):
+              test_position_turnover_keeps_slots_available,
+              test_a_throttled_quote_is_not_an_unroutable_token):
         try:
             await t()
         except Exception as e:
