@@ -40,6 +40,26 @@ class RiskManager:
     #  Sizing
     # ──────────────────────────────────────────────
 
+    @staticmethod
+    def max_position_usd(current_balance: float) -> float:
+        """
+        The hard dollar ceiling for one position at this book size.
+
+        max(fixed floor, percentage of book), then clamped by an absolute backstop so a
+        corrupted balance can never authorise an enormous trade — the $96 all-in that
+        prompted this rewrite came from a book inflated to $2,566 by fabricated profits.
+        """
+        cap = settings.MAX_POSITION_SIZE_USD
+        for threshold, size in settings.POSITION_SIZE_MILESTONES:
+            if current_balance >= threshold:
+                cap = max(cap, size)
+            else:
+                break
+        # The top of the milestone table is the hard maximum. Scaling off the balance
+        # itself would let a corrupted book authorise an enormous trade, which is exactly
+        # how the original $96 all-in happened.
+        return min(cap, settings.MAX_POSITION_SIZE_USD_CEILING)
+
     def _sl_percentage(self, trust_score: float) -> float:
         """
         Stop distance, scaled by trader quality.
@@ -86,8 +106,14 @@ class RiskManager:
         risk_usd = current_balance * (settings.MAX_RISK_PER_TRADE_PCT / 100)
         size = risk_usd / (sl_pct / 100) if sl_pct > 0 else 0.0
 
+        # The dollar ceiling steps up as the account grows (POSITION_SIZE_MILESTONES),
+        # so profits compound without anyone editing config, while the first milestone
+        # acts as a floor that keeps the smaller quality tiers above MIN_POSITION_SIZE_USD
+        # when the book is small.
+        abs_cap = self.max_position_usd(current_balance)
+
         size = min(size, current_balance * (settings.MAX_POSITION_SIZE_PCT / 100))
-        size = min(size, settings.MAX_POSITION_SIZE_USD)
+        size = min(size, abs_cap)
 
         if trust_score >= 90:
             size *= 1.0
@@ -111,7 +137,7 @@ class RiskManager:
                             size, liq_cap, liquidity_usd)
             size = min(size, liq_cap)
 
-        size = min(size, settings.MAX_POSITION_SIZE_USD, current_balance)
+        size = min(size, abs_cap, current_balance)
 
         if size < settings.MIN_POSITION_SIZE_USD:
             # Too small to be worth the round-trip cost — skip rather than take a

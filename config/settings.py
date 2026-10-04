@@ -92,6 +92,54 @@ MAX_OPEN_POSITIONS = _i("MAX_OPEN_POSITIONS", "5")
 # To scale up later, raise this alone — MAX_POSITION_SIZE_PCT already grows the position
 # with the book, this is the ceiling that holds it back on purpose.
 MAX_POSITION_SIZE_USD = _f("MAX_POSITION_SIZE_USD", "5")
+
+# Position size grows with the account, in discrete steps. "book_threshold:max_position",
+# ascending. The ceiling is the last milestone the book has passed.
+#
+#     book >= $0     ->  $5     starting size
+#     book >= $200   ->  $8
+#     book >= $400   ->  $12
+#     book >= $800   ->  $18
+#
+# Deliberately a TABLE and not a percentage of the balance. A percentage scales the
+# ceiling off current_balance, so a corrupted book scales it too — tried first, and
+# test_position_cap_blocks_all_in immediately produced an $85 position from the $2,566
+# book that the original $96 all-in bug created. The top of this table is the hard
+# maximum no matter what the book claims.
+#
+# Steps are far apart on purpose: doubling the account moves a tier, a good afternoon does
+# not. And the first entry acts as a FLOOR, keeping the smaller quality tiers above
+# MIN_POSITION_SIZE_USD while the book is small — a pure percentage blocks the scout tier
+# below roughly an $89 book, and that lockout once stopped the bot trading at all.
+_MILESTONES_DEFAULT = "0:5,200:8,400:12,800:18"
+
+
+def _parse_milestones(raw: str):
+    out = []
+    for part in (raw or "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        a, b = part.split(":")
+        out.append((float(a), float(b)))
+    if not out:
+        raise ValueError("empty milestone table")
+    out.sort(key=lambda x: x[0])
+    return out
+
+
+try:
+    POSITION_SIZE_MILESTONES = _parse_milestones(
+        os.getenv("POSITION_SIZE_MILESTONES", _MILESTONES_DEFAULT))
+    MILESTONES_ERROR = None
+except Exception as _e:      # noqa: BLE001 - reported by validate(), never fatal
+    POSITION_SIZE_MILESTONES = _parse_milestones(_MILESTONES_DEFAULT)
+    MILESTONES_ERROR = str(_e)
+
+# Absolute backstop, never exceeded however large or corrupted the book looks.
+MAX_POSITION_SIZE_USD_CEILING = _f(
+    "MAX_POSITION_SIZE_USD_CEILING",
+    str(max(m[1] for m in POSITION_SIZE_MILESTONES)))
 MIN_POSITION_SIZE_USD = _f("MIN_POSITION_SIZE_USD", "2")
 
 # Never deploy more than this share of the book at once.
@@ -521,6 +569,23 @@ def validate() -> list[str]:
             errors.append("TRADING_MODE=LIVE but SOLANA_WALLET_ADDRESS is empty.")
         if MAX_POSITION_SIZE_USD <= 0:
             errors.append("MAX_POSITION_SIZE_USD must be > 0 in LIVE mode.")
+
+    if MILESTONES_ERROR:
+        errors.append(f"POSITION_SIZE_MILESTONES is malformed ({MILESTONES_ERROR}).")
+    _ms = [m[1] for m in POSITION_SIZE_MILESTONES]
+    if _ms != sorted(_ms):
+        errors.append(
+            f"POSITION_SIZE_MILESTONES sizes must increase with the book, got {_ms}.")
+    if POSITION_SIZE_MILESTONES[0][0] > 0:
+        errors.append(
+            "POSITION_SIZE_MILESTONES must start at book 0 so there is a size floor for "
+            "a small book.")
+    if MAX_POSITION_SIZE_USD_CEILING < MAX_POSITION_SIZE_USD:
+        errors.append(
+            f"MAX_POSITION_SIZE_USD_CEILING (${MAX_POSITION_SIZE_USD_CEILING:.0f}) is below "
+            f"MAX_POSITION_SIZE_USD (${MAX_POSITION_SIZE_USD:.0f}); the floor would be "
+            "clamped away."
+        )
 
     if TP_LADDER_ERROR:
         errors.append(f"TP_LADDER is malformed ({TP_LADDER_ERROR}); using the default.")

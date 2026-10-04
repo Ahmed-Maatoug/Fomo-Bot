@@ -37,10 +37,14 @@ from solders.transaction import VersionedTransaction
 
 logger = logging.getLogger("FOMO.SolanaLive")
 
+# Jupiter's own hosts only. public.jupiterapi.com was removed 2026-10-04: it is a
+# third-party proxy that injects a 20 bps platform fee into its quotes, and Jupiter's
+# /swap endpoint then refuses to build the transaction ("feeAccount is required for swap
+# with platformFee"), so every fallback to it lost the trade outright — and had it
+# succeeded we would have been paying ~0.4% round trip to a proxy for nothing.
 JUPITER_API_URLS = [
     "https://lite-api.jup.ag/swap/v1",
     "https://api.jup.ag/swap/v1",
-    "https://public.jupiterapi.com",
 ]
 
 SOL_MINT = "So11111111111111111111111111111111111111112"
@@ -532,6 +536,18 @@ class SolanaLiveTrader:
                     if resp.status == 200:
                         q = await resp.json()
                         if q and q.get("outAmount"):
+                            # A quote carrying a platformFee cannot be built into a swap
+                            # without a feeAccount to pay it into, and we have no reason
+                            # to pay one. Any proxy can inject this, so reject it at the
+                            # source and try the next host rather than discovering it as
+                            # an HTTP 400 at build time with the trade already gone.
+                            if q.get("platformFee"):
+                                logger.warning(
+                                    "Jupiter quote from %s carries a platform fee (%s) — "
+                                    "skipping that host",
+                                    base_url.split("/")[2], q.get("platformFee"),
+                                )
+                                continue
                             q["_source"] = base_url
                             return q
                     else:

@@ -108,11 +108,36 @@ async def test_position_cap_blocks_all_in():
     rm = RiskManager(db)
 
     size = rm.calculate_position_size(trust_score=85, current_balance=2566.21)
-    check("size is capped at MAX_POSITION_SIZE_USD",
-          size <= settings.MAX_POSITION_SIZE_USD,
-          f"${size:.2f} <= ${settings.MAX_POSITION_SIZE_USD:.2f}")
+
+    # The ceiling now steps up with the account (POSITION_SIZE_MILESTONES), so the
+    # contract is "never above the ceiling for this book", not "never above one constant".
+    ceiling = rm.max_position_usd(2566.21)
+    check("size never exceeds the ceiling for this book size",
+          size <= ceiling + 1e-9, f"${size:.2f} <= ${ceiling:.2f}")
+    check("the ceiling itself is bounded by the milestone table",
+          ceiling <= settings.MAX_POSITION_SIZE_USD_CEILING + 1e-9,
+          f"${ceiling:.2f} <= ${settings.MAX_POSITION_SIZE_USD_CEILING:.2f}")
     check("size is nowhere near the old $96.23",
           size < 20.0, f"${size:.2f}")
+
+    # The property that actually mattered in the incident: the BOOK was fiction, the
+    # wallet was not. A fabricated balance must not authorise a meaningful slice of the
+    # real wallet.
+    REAL_WALLET = 95.0
+    check("a fabricated book cannot risk a large share of the REAL wallet",
+          size <= REAL_WALLET * 0.25,
+          f"${size:.2f} is {size / REAL_WALLET * 100:.0f}% of a real ${REAL_WALLET:.0f} "
+          f"wallet (was 100%)")
+
+    # Scaling must be driven by milestones, never by the raw balance: a book claiming
+    # $1,000,000 must size exactly the same as one at the top milestone.
+    check("an absurd balance cannot scale the ceiling past the table",
+          rm.max_position_usd(1_000_000.0) <= settings.MAX_POSITION_SIZE_USD_CEILING + 1e-9,
+          f"${rm.max_position_usd(1_000_000.0):.2f}")
+    check("sizing steps with milestones, not with the balance",
+          rm.max_position_usd(1_000_000.0) == rm.max_position_usd(
+              settings.POSITION_SIZE_MILESTONES[-1][0]),
+          "a $1M book sizes the same as the top milestone")
 
     # And the gate refuses an oversized request even if sizing were bypassed.
     ok, reason = await rm.should_take_trade(
