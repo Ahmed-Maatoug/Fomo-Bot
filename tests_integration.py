@@ -11,6 +11,9 @@ Everything runs in PAPER mode against a throwaway SQLite file. No network, no sw
 import asyncio
 import os
 import sys
+from datetime import datetime, timedelta, timezone
+
+import aiosqlite
 
 os.environ.setdefault("TELEGRAM_BOT_TOKEN", "test")
 os.environ.setdefault("TELEGRAM_ADMIN_CHAT_ID", "1")
@@ -162,60 +165,104 @@ async def test_risk_gates():
 
 
 async def test_full_ladder():
-    """Open -> TP1 (bank 40%) -> TP2 (bank 30%) -> TP3, with correct money at each step."""
-    print("\n[3] Full scale-out ladder")
+    """
+    Walk the whole configured ladder, tier by tier, checking the money at each step.
+
+    Written against settings.TP_LADDER rather than three hardcoded tiers, so changing the
+    ladder changes what this verifies instead of silently invalidating it. The contract
+    at every tier: the stage advances by exactly one, profit is banked, and the stop
+    ratchets UP and never down.
+    """
+    print("\n[3] Full scale-out ladder (%d tiers)" % len(settings.TP_LADDER))
     db = await fresh_db(balance=100.0)
     md = FakeMarketData()
     engine = TradeEngine(db, md)
 
     tid = await open_test_position(db, engine, md, size=10.0, entry=1.0)
     check("position opened", bool(tid), f"trade #{tid}")
-
     p = await db.get_portfolio()
     check("capital was debited", abs(p["current_balance"] - 90.0) < 0.01,
           f"${p['current_balance']:.2f}")
 
-    # Targets must be computed from the REAL entry (paper mode models slippage, so the
-    # fill is a little above 1.0), otherwise the ladder thresholds are missed by a hair.
+    # Targets come off the REAL fill (paper mode models slippage), or the thresholds are
+    # missed by a hair.
     entry = float((await db.get_open_trades())[0]["entry_price"])
 
     def at(pct):
         return entry * (1 + pct / 100)
 
-    # Just past TP1, but below TP2
-    md.price = at(settings.TIERED_TP1_PCT + 5)
-    await engine.check_and_close_positions()
-    t = (await db.get_open_trades())[0]
-    check(f"TP1 fired at +{settings.TIERED_TP1_PCT + 5:.0f}%", t["is_scaled_out"] == 1,
-          f"stage={t['is_scaled_out']}")
-    check("TP1 moved SL to breakeven", abs(t["stop_loss_price"] - t["entry_price"]) < 1e-9)
-    check("TP1 banked a partial profit", t["partial_pnl_usd"] > 0,
-          f"${t['partial_pnl_usd']:.4f}")
+    ladder = settings.TP_LADDER
+    prev_sl = 0.0
+    for idx, (trigger, bank, lock) in enumerate(ladder, start=1):
+        md.price = at(trigger + 2)
+        closed = await engine.check_and_close_positions()
+        open_now = await db.get_open_trades()
 
-    # Just past TP2
-    md.price = at(settings.TIERED_TP2_PCT + 5)
-    await engine.check_and_close_positions()
-    t = (await db.get_open_trades())[0]
-    check(f"TP2 fired at +{settings.TIERED_TP2_PCT + 5:.0f}%", t["is_scaled_out"] == 2,
-          f"stage={t['is_scaled_out']}")
-    check("TP2 locked SL above entry",
-          t["stop_loss_price"] > t["entry_price"],
-          f"SL ${t['stop_loss_price']:.4f} vs entry ${t['entry_price']:.4f}")
-
-    # Past TP3 -> closes the runner
-    md.price = at(settings.TIERED_TP3_PCT + 5)
-    closed = await engine.check_and_close_positions()
-    check("TP3 closed the position", len(closed) == 1 and closed[0]["status"] == "CLOSED_TP3",
-          closed[0]["status"] if closed else "none closed")
-    check("no open positions remain", len(await db.get_open_trades()) == 0)
+        if idx < len(ladder):
+            check(f"TP{idx} fired at +{trigger:.0f}%",
+                  open_now and open_now[0]["is_scaled_out"] == idx,
+                  f"stage={open_now[0]['is_scaled_out'] if open_now else 'closed'}")
+            t = open_now[0]
+            check(f"TP{idx} banked profit", t["partial_pnl_usd"] > 0,
+                  f"${t['partial_pnl_usd']:.4f}")
+            sl = float(t["stop_loss_price"])
+            expected = entry * (1 + lock / 100)
+            check(f"TP{idx} moved the stop to +{lock:.0f}% or better",
+                  sl >= expected - 1e-9,
+                  f"SL ${sl:.6f} vs expected ${expected:.6f}")
+            check(f"TP{idx} never lowered the stop", sl >= prev_sl - 1e-9,
+                  f"${sl:.6f} vs previous ${prev_sl:.6f}")
+            prev_sl = sl
+        else:
+            check(f"the final tier (+{trigger:.0f}%) closes the position",
+                  len(closed) == 1 and closed[0]["status"] == f"CLOSED_TP{idx}",
+                  closed[0]["status"] if closed else "nothing closed")
+            check("no open positions remain", len(open_now) == 0)
 
     p = await db.get_portfolio()
     check("book ended profitable", p["current_balance"] > 100.0,
           f"${p['current_balance']:.2f}")
-    check("total_pnl_usd includes the banked scale-outs",
+    check("total_pnl_usd includes every banked tier",
           abs(p["total_pnl_usd"] - (p["current_balance"] - 100.0)) < 0.01,
           f"pnl ${p['total_pnl_usd']:.4f} vs balance delta "
           f"${p['current_balance'] - 100.0:.4f}")
+
+
+async def test_ladder_survives_a_price_gap():
+    """
+    A token can gap past several tiers between two five-second polls. Every crossed tier
+    must still fire, in order, each banking its share and ratcheting the stop — skipping
+    straight to the highest one would leave the earlier tiers' profit unbanked.
+    """
+    print("\n[3b] A price gap must fire every tier it crossed")
+    db = await fresh_db(balance=100.0)
+    md = FakeMarketData()
+    engine = TradeEngine(db, md)
+    await open_test_position(db, engine, md, size=10.0, entry=1.0)
+    entry = float((await db.get_open_trades())[0]["entry_price"])
+
+    ladder = settings.TP_LADDER
+    target_idx = min(3, len(ladder) - 1)          # gap straight past tier 3
+    md.price = entry * (1 + (ladder[target_idx - 1][0] + 2) / 100)
+
+    await engine.check_and_close_positions()
+    t = (await db.get_open_trades())[0]
+    check(f"a gap to +{ladder[target_idx - 1][0]:.0f}% advanced to stage {target_idx}",
+          t["is_scaled_out"] == target_idx, f"stage={t['is_scaled_out']}")
+    check("every crossed tier banked, not just the last",
+          t["partial_pnl_usd"] > 0, f"${t['partial_pnl_usd']:.4f}")
+    expected_sl = entry * (1 + ladder[target_idx - 1][2] / 100)
+    check("the stop reflects the HIGHEST tier crossed",
+          float(t["stop_loss_price"]) >= expected_sl - 1e-9,
+          f"SL ${float(t['stop_loss_price']):.6f} vs ${expected_sl:.6f}")
+
+    # Banking is quoted against the ORIGINAL position, so after N tiers the remaining
+    # size must equal 1 - sum(banked) of what we started with.
+    banked = sum(b for _, b, _ in ladder[:target_idx])
+    remaining = float(t["position_size_usd"])
+    check("the remaining size matches the ladder's arithmetic",
+          abs(remaining - 10.0 * (1 - banked)) < 10.0 * 0.06,
+          f"${remaining:.2f} left, ladder implies ~${10.0 * (1 - banked):.2f}")
 
 
 async def test_trail_does_not_preempt_ladder():
@@ -1045,12 +1092,78 @@ async def test_all_rpcs_cooling_must_not_mean_going_blind():
     check("and that read succeeds too", isinstance(out2, dict))
 
 
+async def test_a_banked_position_that_stalls_frees_its_slot():
+    """
+    With only MAX_OPEN_POSITIONS slots, a winner that has stopped moving is not free to
+    hold: every signal arriving while the slots are full is a trade not taken.
+
+    Once TP_STALE_AFTER_TIER has banked, the downside is already protected by that tier's
+    locked stop, so little is defended by waiting and a real opportunity cost is paid. The
+    clock runs from the LAST TIER BANKED, not from when the position opened — a position
+    still climbing through tiers is working and must never be cut.
+    """
+    print("\n[23] A banked position that stalls must free its slot")
+    db = await fresh_db(balance=100.0)
+    md = FakeMarketData()
+    engine = TradeEngine(db, md)
+    await open_test_position(db, engine, md, size=10.0, entry=1.0)
+    entry = float((await db.get_open_trades())[0]["entry_price"])
+
+    tier = settings.TP_STALE_AFTER_TIER
+    trigger = settings.TP_LADDER[tier - 1][0]
+
+    # Climb to the tier that arms the rule.
+    md.price = entry * (1 + (trigger + 2) / 100)
+    await engine.check_and_close_positions()
+    t = (await db.get_open_trades())[0]
+    check(f"reached TP{tier}", t["is_scaled_out"] == tier, f"stage={t['is_scaled_out']}")
+
+    # Still fresh: it must be left alone.
+    closed = await engine.check_and_close_positions()
+    check("a freshly banked position is NOT cut", len(closed) == 0,
+          closed[0]["status"] if closed else "held")
+
+    # Age the last tier past the limit.
+    old = (datetime.now(timezone.utc)
+           - timedelta(hours=settings.TP_STALE_HOURS + 0.5)).strftime("%Y-%m-%d %H:%M:%S")
+    async with aiosqlite.connect(db.db_path) as conn:
+        await conn.execute("UPDATE paper_trades SET last_scale_at = ? WHERE id = ?",
+                           (old, t["id"]))
+        await conn.commit()
+
+    closed = await engine.check_and_close_positions()
+    check(f"after {settings.TP_STALE_HOURS:.0f}h idle it closes",
+          len(closed) == 1 and closed[0]["status"] == "CLOSED_STALE",
+          closed[0]["status"] if closed else "still open")
+    check("the slot is free again", len(await db.get_open_trades()) == 0)
+
+    p = await db.get_portfolio()
+    check("and it closed in profit, not as a loss", p["current_balance"] > 100.0,
+          f"${p['current_balance']:.2f}")
+
+    # A position that has NOT reached the arming tier must never be cut by this rule,
+    # however long it has been open — that is what POSITION_TIMEOUT_HOURS is for.
+    db2 = await fresh_db(balance=100.0)
+    md2 = FakeMarketData()
+    eng2 = TradeEngine(db2, md2)
+    await open_test_position(db2, eng2, md2, size=10.0, entry=1.0)
+    e2 = float((await db2.get_open_trades())[0]["entry_price"])
+    md2.price = e2 * 1.02                      # barely up, no tier banked
+    async with aiosqlite.connect(db2.db_path) as conn:
+        await conn.execute("UPDATE paper_trades SET last_scale_at = ? WHERE id = 1", (old,))
+        await conn.commit()
+    closed = await eng2.check_and_close_positions()
+    check("a position below the arming tier is untouched by the stale rule",
+          len(closed) == 0, closed[0]["status"] if closed else "held")
+
+
 async def main():
     print("=" * 78)
     print("FOMO BOT — INTEGRATION TESTS (PAPER mode, throwaway DB, no network)")
     print("=" * 78)
 
     for t in (test_position_cap_blocks_all_in, test_risk_gates, test_full_ladder,
+              test_ladder_survives_a_price_gap,
               test_trail_does_not_preempt_ladder, test_trail_protects_after_tp1,
               test_stop_loss, test_unreliable_price_protects_but_does_not_profit_take,
               test_no_double_settlement, test_exposure_and_duplicates,
@@ -1065,7 +1178,8 @@ async def main():
               test_price_survives_a_throttled_jupiter_price_api,
               test_market_data_surface_is_intact,
               test_an_rpc_error_body_must_not_end_the_failover,
-              test_all_rpcs_cooling_must_not_mean_going_blind):
+              test_all_rpcs_cooling_must_not_mean_going_blind,
+              test_a_banked_position_that_stalls_frees_its_slot):
         try:
             await t()
         except Exception as e:

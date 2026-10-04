@@ -384,14 +384,36 @@ class TradeEngine:
             # Stop loss and trail have already been evaluated above; skip the ladder.
             return await self._maybe_timeout(trade, now, current_price)
 
-        tp1_hit = stage < 1 and price_change_pct >= settings.TIERED_TP1_PCT - EPS
-        if tp1_hit:
+        ladder = settings.TP_LADDER
+        for idx, (trigger_pct, bank_of_original, lock_pct) in enumerate(ladder, start=1):
+            if stage >= idx:
+                continue                      # already banked
+            if price_change_pct < trigger_pct - EPS:
+                break                         # triggers ascend; nothing above can be hit
+
+            # The last tier closes whatever is left, so a winner cannot sit on a slot
+            # forever waiting for a target above it.
+            if idx >= len(ladder):
+                return await self._exit_position(
+                    trade, current_price, f"CLOSED_TP{idx}",
+                    reason=f"TP{idx} target +{trigger_pct:.0f}% reached")
+
+            # Bank fractions are quoted against the ORIGINAL position, but the sell is a
+            # fraction of what REMAINS, and the holding has already shrunk at every
+            # earlier tier. Converting here is what keeps "take 20% off" meaning the same
+            # thing at tier 1 and at tier 5.
+            remaining_of_original = 1.0 - sum(t[1] for t in ladder[:idx - 1])
+            if remaining_of_original <= 0:
+                break
+            sell_fraction = min(1.0, bank_of_original / remaining_of_original)
+
             # max() so a tier can only ever RAISE the stop. If the trailing stop has
             # already ratcheted above this tier's level, overwriting it would hand back
             # profit that was already locked in.
-            ok = await self._scale_out(trade, current_price, stage_target=1,
-                                        sell_fraction=settings.TIERED_TP1_SELL_RATIO,
-                                        new_sl=max(entry_price, stop_loss))
+            lock_price = entry_price * (1 + lock_pct / 100.0)
+            ok = await self._scale_out(trade, current_price, stage_target=idx,
+                                        sell_fraction=sell_fraction,
+                                        new_sl=max(lock_price, stop_loss))
             if not ok:
                 return None
             trade = await self._refresh(trade_id) or trade
@@ -399,24 +421,40 @@ class TradeEngine:
             position_size = float(trade.get("position_size_usd") or 0.0)
             stop_loss = float(trade.get("stop_loss_price") or 0.0)
 
-        tp2_hit = stage < 2 and price_change_pct >= settings.TIERED_TP2_PCT - EPS
-        if tp2_hit:
-            tp2_lock = entry_price * (1 + settings.TP2_LOCK_PROFIT_PCT / 100)
-            ok = await self._scale_out(trade, current_price, stage_target=2,
-                                        sell_fraction=settings.TIERED_TP2_SELL_RATIO,
-                                        new_sl=max(tp2_lock, stop_loss))
-            if not ok:
-                return None
-            trade = await self._refresh(trade_id) or trade
-            stage = int(trade.get("is_scaled_out") or 0)
-            position_size = float(trade.get("position_size_usd") or 0.0)
-            stop_loss = float(trade.get("stop_loss_price") or 0.0)
-
-        if price_change_pct >= settings.TIERED_TP3_PCT - EPS:
-            return await self._exit_position(trade, current_price, "CLOSED_TP3",
-                                             reason=f"TP3 target +{settings.TIERED_TP3_PCT}% reached")
+        stale = await self._maybe_stale(trade, now, current_price, stage)
+        if stale is not None:
+            return stale
 
         return await self._maybe_timeout(trade, now, current_price)
+
+    async def _maybe_stale(self, trade: dict, now: datetime, current_price: float,
+                           stage: int) -> dict | None:
+        """
+        Close a position that banked a tier and then stopped going anywhere.
+
+        A winner holding one of MAX_OPEN_POSITIONS slots is not free: every signal that
+        arrives while the slots are full is a trade not taken. Once TP_STALE_AFTER_TIER
+        has banked, the downside is already protected by that tier's locked stop, so
+        there is little left to defend by waiting — but there is a real cost to doing so.
+        """
+        if settings.TP_STALE_HOURS <= 0 or stage < settings.TP_STALE_AFTER_TIER:
+            return None
+        since = (self._parse_ts(trade.get("last_scale_at"))
+                 or self._parse_ts(trade.get("opened_at")))
+        if not since:
+            return None
+        idle = now - since
+        if idle < timedelta(hours=settings.TP_STALE_HOURS):
+            return None
+        hours = idle.total_seconds() / 3600.0
+        logger.info(
+            "STALE %s: TP%d banked and no further tier in %.1fh — closing to free the slot",
+            trade.get("token_symbol"), stage, hours,
+        )
+        return await self._exit_position(
+            trade, current_price, "CLOSED_STALE",
+            reason=(f"TP{stage} banked, then idle {hours:.1f}h "
+                    f"(>{settings.TP_STALE_HOURS:.0f}h) — freeing the position slot"))
 
     async def _refresh(self, trade_id: int) -> dict | None:
         for t in await self.db.get_open_trades():

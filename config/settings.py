@@ -110,11 +110,63 @@ STOP_LOSS_DECENT_PCT = _f("STOP_LOSS_DECENT_PCT", "22")  # score >= 60
 DEFAULT_STOP_LOSS_PCT = _f("DEFAULT_STOP_LOSS_PCT", "18")
 DEFAULT_TAKE_PROFIT_PCT = _f("DEFAULT_TAKE_PROFIT_PCT", "30")
 
-TIERED_TP1_PCT = _f("TIERED_TP1_PCT", "20.0")
-TIERED_TP1_SELL_RATIO = _f("TIERED_TP1_SELL_RATIO", "0.40")   # bank 40%, SL -> breakeven
-TIERED_TP2_PCT = _f("TIERED_TP2_PCT", "45.0")
-TIERED_TP2_SELL_RATIO = _f("TIERED_TP2_SELL_RATIO", "0.30")   # bank another 30% of the ORIGINAL
-TIERED_TP3_PCT = _f("TIERED_TP3_PCT", "150.0")                # close the runner
+# ── Take-profit ladder ────────────────────────────────────────────────────────
+# "trigger:bank:lock" per tier, comma separated, where bank and lock are percentages:
+#   trigger  gain at which the tier fires
+#   bank     how much of the ORIGINAL position to sell there
+#   lock     where the stop loss moves to, as a gain from entry
+#
+# Expressed against the ORIGINAL position because that is how a person reads "take 20%
+# off". The engine converts to a fraction of what REMAINS, since the holding shrinks at
+# every tier: banking 20% of the original at tier 3 means selling 33% of what is left.
+#
+# The last tier closes whatever is still open, so a winner cannot sit on a position slot
+# forever.
+_TP_LADDER_DEFAULT = "15:20:0,35:20:10,65:20:35,80:15:55,120:15:85,150:100:115"
+
+
+def _parse_tp_ladder(raw: str):
+    """
+    Parse the ladder, falling back to the default rather than refusing to start.
+
+    A malformed ladder must never take the bot down mid-deploy: a running bot with the
+    default ladder is strictly better than a dead one, and validate() reports the problem.
+    """
+    out = []
+    for part in (raw or "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        bits = part.split(":")
+        if len(bits) != 3:
+            raise ValueError(f"tier '{part}' must be trigger:bank:lock")
+        trigger, bank, lock = (float(b) for b in bits)
+        out.append((trigger, bank / 100.0, lock))
+    if not out:
+        raise ValueError("empty ladder")
+    return out
+
+
+try:
+    TP_LADDER = _parse_tp_ladder(os.getenv("TP_LADDER", _TP_LADDER_DEFAULT))
+    TP_LADDER_ERROR = None
+except Exception as _e:      # noqa: BLE001 - reported by validate(), never fatal here
+    TP_LADDER = _parse_tp_ladder(_TP_LADDER_DEFAULT)
+    TP_LADDER_ERROR = str(_e)
+
+# A position that has reached this tier and then drifted for TP_STALE_HOURS is closed.
+# With MAX_OPEN_POSITIONS slots, a winner that stops moving is not free to hold: it costs
+# every signal that arrives while all slots are occupied. Set hours to 0 to disable.
+TP_STALE_AFTER_TIER = _i("TP_STALE_AFTER_TIER", "3")
+TP_STALE_HOURS = _f("TP_STALE_HOURS", "3.0")
+
+# Back-compat aliases. Several modules and notifications read these by name; they are
+# derived from the ladder so there is exactly one source of truth.
+TIERED_TP1_PCT = TP_LADDER[0][0]
+TIERED_TP2_PCT = TP_LADDER[1][0] if len(TP_LADDER) > 1 else TP_LADDER[0][0]
+TIERED_TP3_PCT = TP_LADDER[-1][0]
+TIERED_TP1_SELL_RATIO = TP_LADDER[0][1]
+TIERED_TP2_SELL_RATIO = TP_LADDER[1][1] if len(TP_LADDER) > 1 else 0.0
 TP2_LOCK_PROFIT_PCT = _f("TP2_LOCK_PROFIT_PCT", "15.0")       # SL after TP2
 
 # Trailing stop. CRITICAL: the trail only engages AFTER TP1 has banked. Previously it
@@ -437,15 +489,37 @@ def validate() -> list[str]:
         if MAX_POSITION_SIZE_USD <= 0:
             errors.append("MAX_POSITION_SIZE_USD must be > 0 in LIVE mode.")
 
-    if TIERED_TP1_PCT >= TIERED_TP2_PCT or TIERED_TP2_PCT >= TIERED_TP3_PCT:
-        errors.append("Take-profit tiers must increase: TP1 < TP2 < TP3.")
+    if TP_LADDER_ERROR:
+        errors.append(f"TP_LADDER is malformed ({TP_LADDER_ERROR}); using the default.")
+
+    _trigs = [t[0] for t in TP_LADDER]
+    if _trigs != sorted(set(_trigs)):
+        errors.append(f"TP_LADDER triggers must strictly increase, got {_trigs}.")
+    _banked = sum(t[1] for t in TP_LADDER[:-1])
+    if _banked >= 1.0:
+        errors.append(
+            f"TP_LADDER banks {_banked * 100:.0f}% of the position before the final tier; "
+            "it must leave something for the last tier to sell."
+        )
+    for _i_, (_trig, _bank, _lock) in enumerate(TP_LADDER, start=1):
+        if _lock >= _trig:
+            errors.append(
+                f"TP_LADDER tier {_i_} locks the stop at +{_lock:.0f}% which is at or above "
+                f"its own +{_trig:.0f}% trigger — the position would stop out instantly."
+            )
+        if not (0.0 < _bank <= 1.0):
+            errors.append(f"TP_LADDER tier {_i_} banks {_bank * 100:.0f}%, must be 0-100.")
+    if TP_STALE_AFTER_TIER > len(TP_LADDER):
+        warnings.append(
+            f"TP_STALE_AFTER_TIER ({TP_STALE_AFTER_TIER}) is beyond the last tier "
+            f"({len(TP_LADDER)}), so the stale-position rule can never fire."
+        )
     if TRAIL_ACTIVATION_AFTER_TP1_PCT <= TIERED_TP1_PCT:
         warnings.append(
             f"TRAIL_ACTIVATION_AFTER_TP1_PCT ({TRAIL_ACTIVATION_AFTER_TP1_PCT}) is not above "
             f"TIERED_TP1_PCT ({TIERED_TP1_PCT}); the trail may pre-empt the ladder."
         )
-    if TIERED_TP1_SELL_RATIO + TIERED_TP2_SELL_RATIO >= 1.0:
-        errors.append("TIERED_TP1_SELL_RATIO + TIERED_TP2_SELL_RATIO must be < 1.0.")
+
     if MIN_POSITION_SIZE_USD > MAX_POSITION_SIZE_USD:
         errors.append("MIN_POSITION_SIZE_USD cannot exceed MAX_POSITION_SIZE_USD.")
     if GAS_FLOOR_SOL >= GAS_TARGET_SOL:

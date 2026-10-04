@@ -134,6 +134,10 @@ class Database:
                 "ALTER TABLE traders ADD COLUMN consecutive_losses INTEGER DEFAULT 0",
                 "ALTER TABLE traders ADD COLUMN cooldown_until TIMESTAMP",
                 "ALTER TABLE paper_trades ADD COLUMN is_scaled_out BOOLEAN DEFAULT 0",
+                # When the most recent tier banked. The stale-position rule needs to
+                # know how long a position has sat WITHOUT advancing a tier, which is
+                # not the same as how long it has been open.
+                "ALTER TABLE paper_trades ADD COLUMN last_scale_at TIMESTAMP",
                 "ALTER TABLE paper_trades ADD COLUMN partial_pnl_usd REAL DEFAULT 0",
                 "ALTER TABLE paper_trades ADD COLUMN is_live BOOLEAN DEFAULT 0",
                 "ALTER TABLE paper_trades ADD COLUMN tx_hash TEXT",
@@ -1025,7 +1029,8 @@ class Database:
                            usd_received = COALESCE(usd_received, 0) + ?,
                            fees_sol = COALESCE(fees_sol, 0) + ?,
                            tokens_held_raw = COALESCE(?, tokens_held_raw),
-                           exit_tx_hash = COALESCE(?, exit_tx_hash)
+                           exit_tx_hash = COALESCE(?, exit_tx_hash),
+                           last_scale_at = CURRENT_TIMESTAMP
                        WHERE id = ?""",
                     (new_size_usd, new_sl, scale_stage, partial_pnl_usd or 0.0,
                      credit if usd_received is not None else 0.0, fees_sol or 0.0,

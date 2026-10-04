@@ -106,21 +106,6 @@ services:
       - key: AUTO_HALT_ON_DAILY_LOSS
         value: "true"
 
-      # ---- Exit ladder. TRAIL_ACTIVATION must stay above TIERED_TP1_PCT or the
-      #      trailing stop pre-empts the ladder (which is why no historical trade ever
-      #      scaled out). ----
-      - key: TIERED_TP1_PCT
-        value: "20"
-      - key: TIERED_TP1_SELL_RATIO
-        value: "0.40"
-      - key: TIERED_TP2_PCT
-        value: "45"
-      - key: TIERED_TP2_SELL_RATIO
-        value: "0.30"
-      - key: TIERED_TP3_PCT
-        value: "150"
-      - key: TP2_LOCK_PROFIT_PCT
-        value: "15"
       - key: TRAIL_ACTIVATION_AFTER_TP1_PCT
         value: "28"
       - key: TRAIL_DISTANCE_AFTER_TP1_PCT

@@ -124,29 +124,39 @@ class TelegramControlBot:
                     f"Trader: {trader}\n"
                     f"{details}"
                 )
-            elif action in ("TRADE_SCALE_OUT", "TRADE_SCALE_OUT_TP1"):
+            elif action == "TRADE_SCALE_OUT" or action.startswith("TRADE_SCALE_OUT_TP"):
+                # One handler for every tier, reading TP_LADDER, so the figures quoted can
+                # never drift from what the engine actually did.
                 emoji = "🎯"
                 pnl_pct = event.get("pnl_pct", 0)
                 pnl_usd = event.get("pnl_usd", 0)
+                try:
+                    tier = int(action.rsplit("TP", 1)[1])
+                except (ValueError, IndexError):
+                    tier = 1
+                ladder = settings.TP_LADDER
+                idx = max(1, min(tier, len(ladder)))
+                trig, bank, lock = ladder[idx - 1]
+                banked_total = sum(b for _, b, _ in ladder[:idx]) * 100
+                left = max(0.0, 100.0 - banked_total)
+
+                if lock <= 0:
+                    risk_line = "Stop Loss moved to <b>BREAKEVEN — this trade can no longer lose</b>."
+                else:
+                    risk_line = f"Stop Loss locked at <b>+{lock:.0f}% guaranteed profit</b>."
+
+                nxt = (f"Remaining {left:.0f}% riding toward TP{idx + 1} "
+                       f"(+{ladder[idx][0]:.0f}%)." if idx < len(ladder)
+                       else "Final tier — position closed.")
+
                 msg = (
-                    f"{emoji} <b>TP1 HIT (+{settings.TIERED_TP1_PCT:.0f}% SCALE-OUT)</b>\n\n"
+                    f"{emoji} <b>TP{idx} HIT (+{trig:.0f}%)</b>\n\n"
                     f"Token: <b>{token}</b>\n"
                     f"Gain: <b>+{pnl_pct:.1f}% (+${pnl_usd:.2f})</b>\n"
-                    f"Action: 40% sold into cash profit.\n"
-                    f"Risk Status: Stop Loss moved to <b>BREAKEVEN ($0.00 RISK)</b>!\n"
-                    f"Remaining 60% riding toward TP2 (+{settings.TIERED_TP2_PCT:.0f}%) & TP3 (+{settings.TIERED_TP3_PCT:.0f}%)."
-                )
-            elif action == "TRADE_SCALE_OUT_TP2":
-                emoji = "🎯"
-                pnl_pct = event.get("pnl_pct", 0)
-                pnl_usd = event.get("pnl_usd", 0)
-                msg = (
-                    f"{emoji} <b>TP2 HIT (+{settings.TIERED_TP2_PCT:.0f}% SCALE-OUT)</b>\n\n"
-                    f"Token: <b>{token}</b>\n"
-                    f"Gain: <b>+{pnl_pct:.1f}% (+${pnl_usd:.2f})</b>\n"
-                    f"Action: 30% more sold into cash profit.\n"
-                    f"Risk Status: Stop Loss locked at <b>+15% GUARANTEED PROFIT</b>!\n"
-                    f"Remaining 30% moonbag runner hunting TP3 (+{settings.TIERED_TP3_PCT:.0f}%)."
+                    f"Action: banked {bank * 100:.0f}% of the original position "
+                    f"({banked_total:.0f}% sold in total).\n"
+                    f"{risk_line}\n"
+                    f"{nxt}"
                 )
             elif action == "PRICE_ERROR":
                 emoji = "!"
@@ -723,17 +733,39 @@ class TelegramControlBot:
                 status_emoji = "🟢 WINNING" if pnl_pct > 0 else ("🔴 LOSING" if pnl_pct < 0 else "⚪ EVEN")
                 pnl_sign = "+" if pnl_pct >= 0 else ""
 
-                tp1_p = entry * (1 + settings.TIERED_TP1_PCT / 100)
-                tp2_p = entry * (1 + settings.TIERED_TP2_PCT / 100)
-                tp3_p = max(pos.get("take_profit_price", 0), entry * (1 + settings.TIERED_TP3_PCT / 100))
-
                 stage = pos.get("is_scaled_out", 0) or 0
-                if stage == 1:
-                    stage_badge = "🎯 <b>Stage:</b> TP1 HIT (40% Banked | SL at Breakeven)"
-                elif stage >= 2:
-                    stage_badge = "🎯 <b>Stage:</b> TP2 HIT (70% Banked | SL at +15% Locked)"
+                ladder = settings.TP_LADDER
+
+                # Built from TP_LADDER so the display can never drift from the engine.
+                ladder_lines = ""
+                banked_pct = 0.0
+                for i, (trig, bank, lock) in enumerate(ladder, start=1):
+                    tp_price = entry * (1 + trig / 100)
+                    done = stage >= i
+                    if done:
+                        banked_pct += bank * 100
+                    mark = "✅" if done else ("🚀" if i == len(ladder) else "🎯")
+                    if i == len(ladder):
+                        what = "closes the position"
+                    else:
+                        what = f"bank {bank * 100:.0f}% & stop to +{lock:.0f}%"
+                    ladder_lines += (f"   {mark} <b>TP{i} (+{trig:.0f}%):</b> "
+                                     f"${tp_price:.8f} ({what})\n")
+
+                if stage <= 0:
+                    stage_badge = (f"⏳ <b>Stage:</b> hunting TP1 "
+                                   f"(+{ladder[0][0]:.0f}%)")
                 else:
-                    stage_badge = "⏳ <b>Stage:</b> Hunting TP1 (+20%)"
+                    nxt = (f" | next TP{stage + 1} +{ladder[stage][0]:.0f}%"
+                           if stage < len(ladder) else "")
+                    stage_badge = (f"🎯 <b>Stage:</b> TP{stage} banked "
+                                   f"({banked_pct:.0f}% sold){nxt}")
+
+                # Once the stale rule is armed, say so — a position about to be closed for
+                # drifting should not be a surprise.
+                if (settings.TP_STALE_HOURS > 0 and stage >= settings.TP_STALE_AFTER_TIER):
+                    stage_badge += (f"\n   ⏱ <b>Slot timer:</b> closes if idle "
+                                    f"{settings.TP_STALE_HOURS:.0f}h after the last tier")
 
                 tx_link = ""
                 if pos.get("tx_hash"):
@@ -745,9 +777,7 @@ class TelegramControlBot:
                     f"   <b>Live Price:</b> ${cur_price:.8f}\n"
                     f"   <b>Entry Price:</b> ${entry:.8f} | Size: ${pos['position_size_usd']:.2f}\n"
                     f"   🛑 <b>Stop Loss:</b> ${pos['stop_loss_price']:.8f} ({sl_pct:+.1f}%)\n"
-                    f"   🎯 <b>TP1 (+{settings.TIERED_TP1_PCT:.0f}%):</b> ${tp1_p:.8f} (Bank 40% & Breakeven SL)\n"
-                    f"   🎯 <b>TP2 (+{settings.TIERED_TP2_PCT:.0f}%):</b> ${tp2_p:.8f} (Bank 30% & Lock +15%)\n"
-                    f"   🚀 <b>TP3 (+{settings.TIERED_TP3_PCT:.0f}%):</b> ${tp3_p:.8f} (Moonbag Runner)\n"
+                    f"{ladder_lines}"
                     f"   {stage_badge}\n"
                     f"   👤 <b>Trader:</b> {trader_name}{tx_link}\n\n"
                 )
