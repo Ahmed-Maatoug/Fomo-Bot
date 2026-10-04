@@ -626,9 +626,14 @@ class SolanaLiveTrader:
         hosts = [quote_resp.get("_source")] if quote_resp.get("_source") else []
         hosts += [h for h in JUPITER_API_URLS if h != quote_resp.get("_source")]
 
-        for base_url in hosts:
-            if not base_url:
-                continue
+        # Two passes: every host once, then once more after a pause. The swap build was
+        # the only step in the chain with no retry — the quote retries and the RPC fails
+        # over — so a single 429 threw away a trade whose quote was already in hand and
+        # whose capital was already reserved.
+        attempts = [(h, 0.0) for h in hosts if h] + [(h, 2.5) for h in hosts if h]
+        for base_url, wait in attempts:
+            if wait:
+                await asyncio.sleep(wait)
             try:
                 async with session.post(
                     f"{base_url}/swap", json=payload, timeout=aiohttp.ClientTimeout(total=15)
@@ -647,7 +652,12 @@ class SolanaLiveTrader:
                         # three separate blockers each cost a day to find.
                         self._last_swap_error = (
                             f"HTTP {resp.status} from {base_url.split('/')[2]}: {body}")
-                        logger.warning("Jupiter swap build failed: %s", self._last_swap_error)
+                        if resp.status in (429, 503):
+                            logger.warning("Jupiter swap build rate limited by %s — "
+                                           "will retry", base_url.split("/")[2])
+                        else:
+                            logger.warning("Jupiter swap build failed: %s",
+                                           self._last_swap_error)
             except Exception as e:
                 self._last_swap_error = f"{type(e).__name__} on {base_url.split('/')[2]}: {e}"
                 logger.warning("Jupiter swap build error: %s", self._last_swap_error)
@@ -852,7 +862,7 @@ class SolanaLiveTrader:
                 logger.warning("Jupiter quote unreachable (%s) — retrying once",
                                self._last_quote_error)
                 await asyncio.sleep(3.0)
-                quote = await self._get_quote(input_mint, token_mint, raw_amount,
+                quote = await self._get_quote(input_mint, output_mint, raw_amount,
                                               slippage_bps, dynamic_slippage=True)
 
             if not quote:

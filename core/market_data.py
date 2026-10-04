@@ -70,7 +70,13 @@ CONSENSUS_TOLERANCE_PCT = _settings.PRICE_CONSENSUS_TOLERANCE_PCT
 # produce a usable, conservative price so an open position keeps its stop loss.
 UNUSABLE_SPREAD_PCT = float(os.getenv("PRICE_UNUSABLE_SPREAD_PCT", "100.0"))
 
-PRICE_CACHE_TTL = 3.0       # seconds — the SL/TP loop runs every 5s
+# 10s, not 3s. With the SL/TP loop at 5s, a 3s cache meant nearly every position
+# re-queried Jupiter on every pass: five positions produced ~100 requests/minute against
+# a free-tier limit near 60, so price polling saturated the host that EXECUTION needs and
+# live buys came back "429 rate limit exceeded". These tokens move a median 11% per hour,
+# so a price up to 10s old shifts a stop-loss decision by ~0.03% — far less than the
+# 5-15s Solana confirmation already adds to any exit.
+PRICE_CACHE_TTL = float(os.getenv("PRICE_CACHE_TTL_SECONDS", "10.0"))
 PRICE_CACHE_MAX = 2000
 
 
